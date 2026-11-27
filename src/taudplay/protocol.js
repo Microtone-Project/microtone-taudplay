@@ -20,7 +20,9 @@ export const CMD = {
   SEEK_CUE: "seekCue",     // {cue}
   SET_VOLUME: "volume",    // {volume} 0..255 master
   SET_MONITOR: "monitor",  // {mode} 0 = fold, 1 = binaural (surround songs)
+  SET_TEMPO: "tempo",      // {scale, glideSec} — the host's tempo scale (item 373)
   SET_FADER: "fader",      // {voice, value, samples} — value 0..255, ramped over `samples`
+  STOP_AT_BAR: "stopAtBar", // {rowsPerBar} — halt at the next bar line (0 = don't)
   SNAPSHOT_RETURN: "snapRet", // {buffer} — hand a snapshot buffer back for reuse
 };
 
@@ -45,7 +47,17 @@ export const SNAP_SONG_INDEX = 6;
 export const SNAP_INT_MASK = 7;
 export const SNAP_INT_ARGS = 8;      // 16 words, Int0..IntF
 export const SNAP_INT_COUNT = 16;
-export const SNAP_HEADER = 24;       // voice block starts here
+/** Item 373: the tempo scale in force (a glide moves it), and the tick the
+ *  row has reached — with BPM, speed and the scale, enough to place the
+ *  playhead between rows. */
+export const SNAP_TEMPO_SCALE = 24;
+export const SNAP_TICK = 25;
+/** Item 373: the song's written level now (level.js; −1 = no lane sounds),
+ *  and the seconds of song rendered since the previous snapshot — what the
+ *  radio's watch counts time and hears fade-outs by. */
+export const SNAP_LEVEL = 26;
+export const SNAP_SPAN = 27;
+export const SNAP_HEADER = 28;       // voice block starts here
 
 /** Per-lane block: the two probes plus the gate that says whether to believe
  *  them. `active` is not a third probe — it is what tells a meter to fall to

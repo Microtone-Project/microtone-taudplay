@@ -732,6 +732,26 @@ export class WasmTaudEngine {
   }
   getMonitorMode(ph) { return this._x.tw_get_monitor_mode(this._e); }
 
+  /** The polyphony limit (item 355): how many background voices — ghosts,
+   *  layer children, FM operands — may sound at once (POLYPHONY_MIN…MAX,
+   *  clamped; MAX_BG_VOICES until set). Not touched by any reset. Lowering
+   *  it under sounding voices ramps the surplus out. */
+  setPolyphony(limit) { this._x.tw_set_polyphony(this._e, limit | 0); }
+  getPolyphony() { return this._x.tw_get_polyphony(this._e); }
+
+  /** The tempo scale (item 373, the Music Hub's radio mix): every tick lasts
+   *  1/scale of what the song's BPM says (0.25…4, clamped; 1 until set). With
+   *  `glideSec` > 0 it travels there exponentially over that many seconds of
+   *  the song's ticks. A host setting: no reset touches it. */
+  setTempoScale(scale, glideSec = 0) { this._x.tw_set_tempo_scale(this._e, +scale, +glideSec); }
+  getTempoScale() { return this._x.tw_get_tempo_scale(this._e); }
+
+  /** The lane wavescopes' tap (item 358): while on, the snapshot carries each
+   *  lane's latest SNAP_LS_FRAMES frames, mono (protocol.js SNAP_LS_*). */
+  setLaneScope(on) { this._x.tw_set_lane_scope(this._e, on ? 1 : 0); }
+  /** Item 379: each lane's peak since the last snapshot (protocol.js SNAP_LP_*). */
+  setLanePeak(on) { this._x.tw_set_lane_peak(this._e, on ? 1 : 0); }
+
   setSongGlobalVolume(ph, volume) { this._x.tw_set_song_global_volume(this._e, volume); }
   getSongGlobalVolume(ph) { return this._x.tw_get_song_global_volume(this._e); }
   setSongMixingVolume(ph, volume) { this._x.tw_set_song_mixing_volume(this._e, volume); }

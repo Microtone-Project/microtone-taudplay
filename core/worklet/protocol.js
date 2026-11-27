@@ -9,7 +9,7 @@
 
 import { ANALYSIS_MAX_METERS, SCOPE_FRAMES, SCOPE_CHANNELS } from "../engine/analysis.js";
 import { SPEC_FRAMES, TAP_STAGES, HIST_BUCKETS } from "../engine/loudness.js";
-import { TOTAL_VOICES, NUM_INTERRUPTS, MAX_BG_VOICES } from "../engine/constants.js";
+import { TOTAL_VOICES, MAX_VOICES, NUM_INTERRUPTS, POLYPHONY_DESKTOP } from "../engine/constants.js";
 import { IMX_RING_FRAMES, IMX_COMP_MAX_BANDS, IMX_DEQ_BANDS, IMX_TSH_MAX_BANDS, IMX_TAP_STAGES, IMX_METER_SEATS } from "../engine/imix.js";
 
 export const CMD = Object.freeze({
@@ -63,6 +63,9 @@ export const CMD = Object.freeze({
   USE_AUDIO_PORT: "useAudioPort",                  // {port: MessagePort} — Tier 2 WITHOUT shared memory: one end of a
                                                    //   MessageChannel each to the worklet and the worker (AP below)
   SET_PROFILE: "setProfile",                       // {on} — the audio profiler; sent to the worklet AND the render Worker
+  SET_POLYPHONY: "setPolyphony",                   // {limit} — item 355, background voices that may sound at once
+  SET_LANE_SCOPE: "setLaneScope",                  // {on} — item 358, the lane headers' wavescopes (SNAP_LS_*)
+  SET_LANE_PEAK: "setLanePeak",                    // {on} — item 379, each lane's peak per snapshot (SNAP_LP_*)
 });
 
 // The audio port (CMD.USE_AUDIO_PORT, AUDIO_PORT_MSG): a non-isolated page has no
@@ -303,7 +306,7 @@ export const SNAP_IM_EXPD_LVL = SNAP_IM_EXPD_GR + 1;
 export const SNAP_IM_STRIDE = SNAP_IM_EXPD_LVL + 1;
 export const SNAP_IM_SEATS = IMX_METER_SEATS;
 
-// ── Envelope playheads, after the Mixing-tab blocks ──
+// ── Envelope playheads (and what each voice sounds), after the Mixing-tab blocks ──
 // Every SOUNDING voice's four envelope positions, tagged with the instrument
 // whose envelopes they are — the operator or layer the voice actually plays,
 // not the pattern-level slot SNAP_V_INST reports. The voice array above holds
@@ -324,10 +327,55 @@ export const SNAP_EP_PITCH_IDX = 5;
 export const SNAP_EP_PITCH_TIME = 6;
 export const SNAP_EP_FILTER_IDX = 7;
 export const SNAP_EP_FILTER_TIME = 8;
-export const SNAP_EP_STRIDE = 9;
-export const SNAP_EP_MAX = TOTAL_VOICES + MAX_BG_VOICES;
+// …and what the voice is sounding, as the lane block has it for a lane's own
+// voice (SNAP_V_NOTE, SNAP_V_EFF_VOL, SNAP_V_SAMPLE_*): the Advanced tab's
+// zone map, envelope cursor and play-position hairlines find a layer's or an
+// operator's zone by these (item 353).
+export const SNAP_EP_NOTE = 9;
+export const SNAP_EP_EFF_VOL = 10;
+export const SNAP_EP_SAMPLE_PTR = 11;
+export const SNAP_EP_SAMPLE_LEN = 12;
+export const SNAP_EP_SAMPLE_POS = 13;
+// …and where it sounds, one source at a time: the lane it sounds for (a lane's
+// own voice and that lane's layer children; -1 for an NNA ghost or an FM
+// operator, which carries no place of its own), its pan byte, azimuth and
+// elevation, and how loud the mixer makes it (envelope × fadeout × note volume
+// × fader × the layer's mix gain × its zone's attenuation; the fader is the one
+// the mixer hears it through, so a muted lane's layers and ghosts read 0). The lane block's
+// SNAP_V_EFF_PAN / AZIMUTH are a loudness-weighted MEAN of a layered note's
+// sources; these are the sources themselves, so a view can draw each layer
+// where it is (getLaneSources).
+export const SNAP_EP_LANE = 14;
+export const SNAP_EP_PAN = 15;
+export const SNAP_EP_AZIMUTH = 16;
+export const SNAP_EP_ELEVATION = 17;
+export const SNAP_EP_LOUD = 18;
+export const SNAP_EP_STRIDE = 19;
+// Room for the desktop's default polyphony limit (item 355): past it, the
+// voices beyond are left out of the snapshot (they still sound).
+export const SNAP_EP_MAX = TOTAL_VOICES + POLYPHONY_DESKTOP;
 
-export const SNAP_FLOATS = SNAP_EP_ENTRIES + SNAP_EP_MAX * SNAP_EP_STRIDE;
+// ── Lane wavescopes (item 358) ──
+// Each lane's own signal, mono — its voice, its layers and the ghosts it left,
+// as the mixer adds them (the stem exporter's value) — the latest
+// SNAP_LS_FRAMES frames of each, oldest first. SNAP_LS_LANES says how many
+// lanes are filled: 0 while the tap is off (CMD.SET_LANE_SCOPE), and then
+// nothing after it is current.
+export const SNAP_LS_BASE = SNAP_EP_ENTRIES + SNAP_EP_MAX * SNAP_EP_STRIDE;
+export const SNAP_LS_LANES = SNAP_LS_BASE;
+export const SNAP_LS_DATA = SNAP_LS_BASE + 1;
+export const SNAP_LS_FRAMES = 1024;
+
+// ── Lane peak meters (item 379: a control surface's meter) ──
+// Each lane's largest |signal| (the same per-lane signal as the wavescopes)
+// since the last snapshot, which takes it: linear, 1.0 = full scale.
+// SNAP_LP_LANES says how many lanes are filled — 0 while the tap is off
+// (CMD.SET_LANE_PEAK), and then the values after it are not current.
+export const SNAP_LP_BASE = SNAP_LS_DATA + MAX_VOICES * SNAP_LS_FRAMES;
+export const SNAP_LP_LANES = SNAP_LP_BASE;
+export const SNAP_LP_DATA = SNAP_LP_BASE + 1;
+
+export const SNAP_FLOATS = SNAP_LP_DATA + MAX_VOICES;
 
 // SAB fast path (crossOriginIsolated deploys): one shared buffer holding the
 // float snapshot region plus a trailing Int32 block — cell 0 is the interrupt
