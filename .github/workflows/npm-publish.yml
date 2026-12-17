@@ -1,33 +1,57 @@
-# This workflow will run tests using node and then publish a package to GitHub Packages when a release is created
-# For more information see: https://docs.github.com/en/actions/publishing-packages/publishing-nodejs-packages
+# Publishes the package to npm when package.json carries a version npm does
+# not have yet — a regenerated copy (Microtone.js: node tools/make-taudplay.js)
+# pushed to master is the release, as a version bump is for the desktop app.
+#
+# Trusted publishing (OIDC): no npm token is stored anywhere. npmjs.com →
+# taudplay → Settings → Trusted publishing names this repository
+# (Microtone-Project/microtone-taudplay) and this file (npm-publish.yml); the
+# job's id-token is what npm accepts, and the package gets a provenance
+# statement. package.json's repository.url must name this repository, or npm
+# refuses the provenance.
 
-name: Node.js Package
+name: npm
 
 on:
-  release:
-    types: [created]
+  push:
+    branches: [master]
+    paths: [package.json]
+  workflow_dispatch:
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm ci
+          node-version: 24
       - run: npm test
 
-  publish-npm:
-    needs: build
+  publish:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org/
-      - run: npm ci
-      - run: npm publish
-        env:
-          NODE_AUTH_TOKEN: ${{secrets.npm_token}}
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@latest
+      - name: Publish, unless npm has this version
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          if npm view "$name@$version" version > /dev/null 2>&1; then
+            echo "$name@$version is on npm already: nothing to publish."
+            exit 0
+          fi
+          npm publish --access public
+          echo "### npm: $name@$version published" >> "$GITHUB_STEP_SUMMARY"

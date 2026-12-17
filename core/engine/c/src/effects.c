@@ -383,6 +383,17 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
     }
 }
 
+/* S $3x/$4x/$5x's nibble and low byte → LFO_WAVE_*: x bits 0…1 the shape,
+ * bit 3 the second set (ramp up, square up only, square down only, smooth
+ * random), bit 2 the phase (not here); the low byte's bit 7 starts the shape
+ * half a cycle on. */
+static int lfo_wave_of(int x, int lo)
+{
+    static const int SECOND[4] = { LFO_WAVE_RAMP_UP, LFO_WAVE_SQUARE_UP, LFO_WAVE_SQUARE_DOWN, LFO_WAVE_SMOOTH_RANDOM };
+    int w = (x & 8) ? SECOND[x & 3] : x & 3;
+    return w | ((lo & 0x80) ? LFO_WAVE_HALF : 0);
+}
+
 static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
 {
     int sub = (arg >> 12) & 0xf;
@@ -401,9 +412,9 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
         voice->playbackRate = te_compute_playback_rate(e, voice, voice->noteVal + held_pitch_mods(voice, was), e->tuningRatio);
         break;
     }
-    case 0x3: voice->vibratoWave = x & 3; voice->vibratoRetrig = (x & 4) == 0; break;
-    case 0x4: voice->tremoloWave = x & 3; voice->tremoloRetrig = (x & 4) == 0; break;
-    case 0x5: voice->panbrelloWave = x & 3; voice->panbrelloRetrig = (x & 4) == 0; break;
+    case 0x3: voice->vibratoWave = lfo_wave_of(x, arg); voice->vibratoRetrig = (x & 4) == 0; break;
+    case 0x4: voice->tremoloWave = lfo_wave_of(x, arg); voice->tremoloRetrig = (x & 4) == 0; break;
+    case 0x5: voice->panbrelloWave = lfo_wave_of(x, arg); voice->panbrelloRetrig = (x & 4) == 0; break;
     case 0x6: e->finePatternDelayExtra += x; break;
     case 0x7: {
         bool isMeta = voice->metaForeground;

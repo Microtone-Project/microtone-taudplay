@@ -37,6 +37,46 @@ function makeEnv(defaultValue) {
   return a;
 }
 
+/** LFO waveforms — S $3x/$4x/$5x and an instrument's auto-vibrato (engine
+ *  spec §6.2; the C engine's LFO_WAVE_*). HALF starts the shape half a cycle
+ *  on: sine down first, a ramp from the middle line, a square from the trough.
+ *  The two randoms have no phase, and ignore it. */
+export const LFO_WAVE = Object.freeze({
+  SINE: 0, RAMP_DOWN: 1, SQUARE: 2, RANDOM: 3, RAMP_UP: 4, SQUARE_UP: 5, SQUARE_DOWN: 6, SMOOTH_RANDOM: 7,
+  HALF: 8,
+});
+
+/** Is `wave` (an LFO_WAVE code) one of the randoms, which HALF does not move? */
+export const lfoWaveIsRandom = (wave) => (wave & 7) === LFO_WAVE.RANDOM || (wave & 7) === LFO_WAVE.SMOOTH_RANDOM;
+
+/** Byte 186's auto-vibrato waveform: bits 2…4 the shape, bit 7 HALF. */
+export function vibWaveOfFlag(flag) {
+  return ((flag >>> 2) & 7) | ((flag >>> 4) & LFO_WAVE.HALF);
+}
+
+/** `flag` with its auto-vibrato waveform replaced by `wave` (LFO_WAVE code). */
+export function flagWithVibWave(flag, wave) {
+  return (flag & ~0x9c) | ((wave & 7) << 2) | ((wave & LFO_WAVE.HALF) << 4);
+}
+
+const LFO_SECOND_SET = [LFO_WAVE.RAMP_UP, LFO_WAVE.SQUARE_UP, LFO_WAVE.SQUARE_DOWN, LFO_WAVE.SMOOTH_RANDOM];
+
+/** The waveform an S $3x/$4x/$5x command selects, from its 16-bit argument:
+ *  `{ wave, keep }`, keep = bit 2 (the phase carries over a new note). */
+export function lfoWaveOfCommand(arg) {
+  const x = (arg >>> 8) & 0xf;
+  const shape = (x & 8) ? LFO_SECOND_SET[x & 3] : (x & 3);
+  return { wave: shape | ((arg & 0x80) ? LFO_WAVE.HALF : 0), keep: (x & 4) !== 0 };
+}
+
+/** The argument's low twelve bits (`$xyy`) that select `wave`, for S $3/$4/$5:
+ *  OR in `sub << 12`. */
+export function lfoCommandBits(wave, keep = false) {
+  const shape = wave & 7;
+  const x = shape <= 3 ? shape : 4 + shape;   // the second set: ramp up $8 … smooth random $B
+  return ((x | (keep ? 4 : 0)) << 8) | ((wave & LFO_WAVE.HALF) && !lfoWaveIsRandom(wave) ? 0x80 : 0);
+}
+
 /**
  * One Ixmp "extra sample" patch — overlays sample-scope state on a base
  * instrument for a (noteVal, rowVolume) rectangle. Optional v/p/f/P/x blocks
@@ -757,7 +797,8 @@ export function buildMetaRecord(layers, {
   const fm = type === META_TYPE_FM;
   const use = layers.slice(0, fm ? FM_MAX_OPERATORS : META_MAX_LAYERS);
   const b = new Uint8Array(256);
-  // samplePtr high 16 bits = 0xFFFF is the Metainstrument sentinel; the low
+  // samplePtr bit 31 is the Metainstrument sentinel (§7), and a writer puts
+  // $FFFF in the high 16 bits, as every record before item 427 has; the low
   // bytes carry the flags (byte 0) and the layer count (byte 1) instead.
   // Bit 0: strict layering (type 0) or Easy Mode (type 4) — one bit, two kinds.
   // Bit 2, in a rack only: random phase (§7.7) — every trigger starts the
@@ -1010,6 +1051,9 @@ export class TaudInst {
     // (formant.js lyricSyllable), refreshed in place whenever the record
     // changes. Null for every instrument without lyrics.
     this.lyricEntry = null;
+    // The release instrument the `IRel` section gives this one (§9.22), 0 for
+    // none — attached by the editor's Document, which checks the guard.
+    this.releaseSlot = 0;
     this.lyric = null;
     this._lyricRecipes = null;
 
@@ -1131,8 +1175,8 @@ export class TaudInst {
    *  hand it to the background pool as the New Note Action says, the way the
    *  next note would (spec §5.3 step 13). */
   get retrigFollowsNna() { return (this.instrumentFlag & 0x40) !== 0; }
-  /** 0=sine, 1=ramp-down, 2=square, 3=random, 4=ramp-up (FT2). */
-  get vibratoWaveform() { return (this.instrumentFlag >>> 2) & 0x07; }
+  /** The auto-vibrato waveform, an LFO_WAVE code (HALF included). */
+  get vibratoWaveform() { return vibWaveOfFlag(this.instrumentFlag); }
   get sampleDetuneSigned() {
     const v = this.sampleDetune & 0xffff;
     return v >= 0x8000 ? v - 0x10000 : v;
@@ -1178,6 +1222,17 @@ export class TaudInst {
       for (const l of this.metaLayers) if (l.instIdx >= 1) out.push(l.instIdx & 0x3ff);
     }
     if (this.formant !== null && this.formant.srcInst >= 1) out.push(this.formant.srcInst);
+    return out;
+  }
+  /**
+   * Every instrument this one needs in order to sound as it does: its sources
+   * (sourceSlots) and its release instrument (§9.22). What reachability walks —
+   * cleanup, an export's or an import's closure, a delete's orphans, the
+   * instrument list's children — where sourceSlots is what the RECORD names.
+   */
+  get linkedSlots() {
+    const out = this.sourceSlots;
+    if (this.releaseSlot >= 1) out.push(this.releaseSlot & 0x3ff);
     return out;
   }
 
@@ -1245,19 +1300,19 @@ export class TaudInst {
   }
 
   /** Load a full 256-byte record; detects the Metainstrument sentinel
-   *  (samplePtr high 16 bits == 0xFFFF) and parses its layer table — which for
+   *  (samplePtr bit 31, file format §7; writers put $FFFF in the high half) and parses its layer table — which for
    *  a type-4 record is an operator rack followed by an RPN program (§7.7). */
   loadRecord(b) {
     this.cutoffOverride = -1;
     this.resonanceOverride = -1;
     const sp = ((b[0] & 0xff) | ((b[1] & 0xff) << 8) | ((b[2] & 0xff) << 16)) + (b[3] & 0xff) * 0x1000000;
-    if (((sp >>> 16) & 0xffff) === 0xffff && ((b[0] >>> 4) & 0x0f) === META_TYPE_OPL) {
+    if ((b[3] & 0x80) !== 0 && ((b[0] >>> 4) & 0x0f) === META_TYPE_OPL) {
       this.loadOplRecord(b);
-    } else if (((sp >>> 16) & 0xffff) === 0xffff && ((b[0] >>> 4) & 0x0f) === META_TYPE_PSG) {
+    } else if ((b[3] & 0x80) !== 0 && ((b[0] >>> 4) & 0x0f) === META_TYPE_PSG) {
       this.loadPsgRecord(b);
-    } else if (((sp >>> 16) & 0xffff) === 0xffff && ((b[0] >>> 4) & 0x0f) === META_TYPE_FORMANT) {
+    } else if ((b[3] & 0x80) !== 0 && ((b[0] >>> 4) & 0x0f) === META_TYPE_FORMANT) {
       this.loadFormantRecord(b);
-    } else if (((sp >>> 16) & 0xffff) === 0xffff) {
+    } else if ((b[3] & 0x80) !== 0) {
       this.oplRaw = null;
       this.opl = null;
       this.psgRaw = null;

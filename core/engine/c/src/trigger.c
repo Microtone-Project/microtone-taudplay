@@ -125,7 +125,7 @@ void te_apply_active_sample(TaudVoice *v, const TaudInst *inst, const TaudPatch 
         v->activeVibratoSweep = vibDefer ? inst->vibratoSweep : patch->vibratoSweep;
         v->activeVibratoDepth = vibDefer ? inst->vibratoDepth : patch->vibratoDepth;
         v->activeVibratoRate = vibDefer ? inst->vibratoRate : patch->vibratoRate;
-        v->activeVibratoWaveform = patch->vibratoWaveform == 0xff ? inst_vibrato_waveform(inst) : patch->vibratoWaveform;
+        v->activeVibratoWaveform = patch->vibratoWaveform == 0xff ? inst_vibrato_waveform(inst) : patch->vibratoWaveform & 0x0f;
         if (te_patch_is_stereo(patch)) {
             v->activeChanCount = 2;
             v->activeChanMode = patch->chanMode;
@@ -135,6 +135,16 @@ void te_apply_active_sample(TaudVoice *v, const TaudInst *inst, const TaudPatch 
             v->activeChanMode = 0;
             v->activeChanPtr2 = 0;
         }
+    }
+    /* A loop list (§8.2 "Loop lists") stands in for the sample's length,
+     * play start and loop; a one-shot keeps being one, taking only the
+     * length and play start. The caller settles the list
+     * (te_loops_start) once the playhead and the key-off stand. */
+    v->loopList = patch != NULL ? patch->loops : inst->loops;
+    if (v->loopList != NULL) {
+        v->activeSampleLength = v->loopList->length;
+        v->activeSamplePlayStart = v->loopList->playStart;
+        if ((v->activeLoopMode & 3) == 3) v->loopList = NULL;
     }
     resolve_active_envelopes(v, inst, patch);
 }
@@ -152,6 +162,7 @@ static void drop_background_voice(TaudEngine *e, int idx)
     TaudVoice *culled = e->bg[idx];
     int i;
     culled->active = false;
+    culled->relArmed = false;
     te_bg_remove_at(e, idx);
     if (culled->fmRig != NULL) {
         for (i = e->bgCount - 1; i >= 0; i--) {
@@ -182,6 +193,7 @@ static inline bool bg_leaving(const TaudVoice *v)
 void te_cap_background_voices(TaudEngine *e)
 {
     int live = 0, held = 0, i;
+    if (e->releaseCapHold) { e->releaseCapDue = true; return; }
     for (i = 0; i < e->bgCount; i++) {
         if (e->bg[i]->fmOperator) continue;
         held++;
@@ -194,7 +206,9 @@ void te_cap_background_voices(TaudEngine *e)
             if (!bg_leaving(v) && !v->isLayerChild && !v->fmOperator) { idx = i; break; }
         }
         if (idx < 0) for (i = 0; i < e->bgCount; i++) if (!bg_leaving(e->bg[i]) && !e->bg[i]->fmOperator) { idx = i; break; }
-        /* A ghosted rack's operands follow its carrier's ramp (bg_leaving). */
+        /* A ghosted rack's operands follow its carrier's ramp (bg_leaving).
+         * The limit taking a note is not its release (§9.22). */
+        e->bg[idx]->relArmed = false;
         te_start_cut_ramp(e, e->bg[idx]);
         live--;
     }
@@ -320,8 +334,33 @@ static const TaudFormantPatch *lyric_trigger(TaudVoice *voice, const TaudInst *i
     return syl;
 }
 
+static void trigger_meta_or_note(TaudEngine *e, TaudVoice *voice, int vi, double noteVal, int instId,
+                                 int rowVolOverride, bool lyricReset, bool glide);
+
+/* A lane's note (or an audition's): a note still armed on the voice is let go
+ * by it — the implicit release of a new note on the lane (§9.22) — the
+ * releases still following the lane are left to ring where they are, and the
+ * new note is armed with its own instrument's release, if any. A GLIDE with
+ * no instrument byte (a G or L that starts a silent lane again: a lyric
+ * syllable's) strikes nothing: no release is fired or armed, and what follows
+ * the lane goes on following. With an instrument byte it is a strike. */
 void te_trigger_meta_or_note(TaudEngine *e, TaudVoice *voice, int vi, double noteVal, int instId, int rowVolOverride,
                              bool lyricReset, bool glide)
+{
+    int noteInst = instId != 0 ? instId : voice->displayInst;
+    if (glide && instId == 0) {
+        trigger_meta_or_note(e, voice, vi, noteVal, instId, rowVolOverride, lyricReset, glide);
+        te_release_follow_glide(e, vi, noteVal);
+        return;
+    }
+    if (voice->relArmed) te_release_fire(e, voice);
+    trigger_meta_or_note(e, voice, vi, noteVal, instId, rowVolOverride, lyricReset, glide);
+    te_release_unfollow(e, vi);
+    te_release_arm(e, voice, noteInst, noteVal);
+}
+
+static void trigger_meta_or_note(TaudEngine *e, TaudVoice *voice, int vi, double noteVal, int instId,
+                                 int rowVolOverride, bool lyricReset, bool glide)
 {
     const TaudInst *inst;
     const TaudMetaLayer *layers[META_MAX_LAYERS];
@@ -501,6 +540,110 @@ static void trigger_fm_rack(TaudEngine *e, TaudVoice *voice, int vi, double note
     te_cap_background_voices(e);
 }
 
+/* One voice of a release note (§9.22): a fresh background voice of lane vi,
+ * in the lane's context as `src` — the note let go — left it, struck with
+ * instrument instId at noteVal. Its pan is the instrument's where it has one,
+ * else the note's. */
+static TaudVoice *release_voice(TaudEngine *e, const TaudVoice *src, int vi, int instId, double noteVal, int vol,
+                                NotePanSeed *seed)
+{
+    TaudVoice *r = te_voice_alloc(e);
+    if (r == NULL) return NULL;
+    seed_child_lane_context(r, src, src->channelPan, src->rowPan, src->panbrelloOffset, src->panAzimuth,
+                            src->panElevation);
+    r->fader = src->fader;
+    r->notePan = src->notePan;
+    r->noteElevation = src->noteElevation;
+    r->sourceChannel = vi;
+    te_bg_push(e, r);
+    trigger_note_seed(e, r, noteVal, instId, vol, seed, NULL);
+    r->displayInst = instId;
+    return r;
+}
+
+/* Sound release instrument instId at noteVal and volume `vol` for the note
+ * `src` lets go on lane vi (§9.22, engine spec §5.10), `gain` below its own
+ * level: voices of its own in the background pool, beside whatever the lane
+ * plays next — ghosts from the start, which no later row commands but the
+ * lane's past-note actions, its mute and its fader, and (`follow`: fired from
+ * the lane's own note) its pitch commands until it strikes a new note
+ * (release.c). A layered instrument
+ * sounds each layer its zones pick as one such voice (pans and detunes as
+ * the layers would have them), an FM rack as a rack; never armed. The
+ * polyphony cap waits for the next tick: this runs inside the voice loops. */
+void te_trigger_release_note(TaudEngine *e, const TaudVoice *src, int vi, int instId, double noteVal, int vol,
+                             double gain, bool follow)
+{
+    const TaudInst *inst;
+    const TaudMetaLayer *layers[META_MAX_LAYERS];
+    NotePanSeed seed;
+    int nLayers, gateVol, seedVol, k;
+    double basePan, baseElevation, l0Pan = 0, l0Elevation = 0;
+    TaudVoice *r;
+
+    if (instId <= 0 || instId > 1023) return;
+    inst = &e->instruments[instId];
+    e->imixTrig[instId] = 1;
+    e->releaseCapHold = true;
+    if (!inst_is_meta(inst)) {
+        r = release_voice(e, src, vi, instId, noteVal, vol, &seed);
+        if (r != NULL) { r->activeAttenGain *= gain; r->relFollow = follow; }
+        e->releaseCapHold = false;
+        return;
+    }
+    gateVol = e->ts_wideCells ? asr32(vol, 2) : vol;
+    seedVol = gateVol >= 0 && gateVol <= 0x3f ? gateVol : 0x3f;
+    if (inst_is_fm(inst)) {
+        r = te_voice_alloc(e);
+        if (r != NULL) {
+            seed_child_lane_context(r, src, src->channelPan, src->rowPan, src->panbrelloOffset, src->panAzimuth,
+                                    src->panElevation);
+            r->fader = src->fader;
+            r->notePan = src->notePan;
+            r->noteElevation = src->noteElevation;
+            r->sourceChannel = vi;
+            te_bg_push(e, r);   /* first: the rack's operators are allocated after it */
+            trigger_fm_rack(e, r, vi, noteVal, inst, vol, seedVol);
+            r->displayInst = instId;
+            r->activeAttenGain *= gain;
+            r->relFollow = follow; /* its operators follow it as their rack's */
+        }
+        e->releaseCapHold = false;
+        return;
+    }
+    if (inst->meta->type != META_TYPE_LAYERED) { e->releaseCapHold = false; return; }
+    nLayers = te_inst_resolve_meta_layers(inst, noteVal, seedVol, layers);
+    if (inst->meta->strict) {
+        int n = 0;
+        for (k = 0; k < nLayers; k++) {
+            const TaudMetaLayer *l = layers[k];
+            if (te_inst_resolve_patch(&e->instruments[l->instIdx], pitch_of(l, noteVal), seedVol) != NULL) layers[n++] = l;
+        }
+        nLayers = n;
+    }
+    basePan = src->notePan;
+    baseElevation = src->noteElevation;
+    for (k = 0; k < nLayers; k++) {
+        const TaudMetaLayer *l = layers[k];
+        r = release_voice(e, src, vi, l->instIdx, pitch_of(l, noteVal), vol, &seed);
+        if (r == NULL) break;
+        r->pitchExcess = excess_of(l, noteVal);
+        r->layerMixGain = META_MIX_GAIN[l->mixOctet & 0xff];
+        r->activeAttenGain *= gain;
+        r->relFollow = follow && !l->fixedPitch;
+        r->relFollowOffset = te_layer_note(l, noteVal) - noteVal;
+        /* Layer 0's own pan, where it has one, is the note's; every other
+         * layer keeps its place against it (te_trigger_meta_or_note). */
+        if (k == 0) {
+            if (seed.present) { basePan = seed.pan; baseElevation = seed.elevation; l0Pan = seed.pan; l0Elevation = seed.elevation; }
+        } else {
+            r->notePan = te_bound_note_pan(e, basePan + (seed.present ? seed.pan - l0Pan : 0));
+            r->noteElevation = baseElevation + (seed.present ? seed.elevation - l0Elevation : 0);
+        }
+    }
+    e->releaseCapHold = false;
+}
+
 int te_narrow_vol_axis(const TaudEngine *e, int v)
 {
     return iclamp(e->ts_wideCells ? asr32(v, 2) : v, 0, 0x3f);
@@ -552,6 +695,7 @@ static void trigger_note_seed(TaudEngine *e, TaudVoice *voice, double noteVal, i
     voice->forward = true;
     voice->active = true;
     voice->keyOff = false;
+    te_loops_start(voice);
     if (!(mayCarry && te_env_carry(voice->activeVolEnvLoop))) {
         voice->envIndex = 0;
         voice->envTimeSec = 0.0;
@@ -586,6 +730,7 @@ static void trigger_note_seed(TaudEngine *e, TaudVoice *voice, double noteVal, i
     voice->attackRampSamples = inst_is_chip(inst) ? 0 : e->attackRampSamples;
     voice->autoVibPhase = 0;
     voice->autoVibTicksSinceTrigger = 0;
+    memset(&voice->autoVibSmooth, 0, sizeof voice->autoVibSmooth);
     voice->nesDpcmCounter = 63;
     memset(&voice->right, 0, sizeof voice->right);
     voice->right.nesDpcmCounter = 63;
@@ -600,6 +745,16 @@ static void trigger_note_seed(TaudEngine *e, TaudVoice *voice, double noteVal, i
         ? (int)(te_random(e) * (2 * inst->volumeSwing + 1)) - inst->volumeSwing : 0;
     voice->randomPanBias = inst->panSwing != 0
         ? (int)(te_random(e) * (2 * inst->panSwing + 1)) - inst->panSwing : 0;
+    /* Pitch-pan separation (§4.3): this note's own offset, beside the swing,
+     * never written into the note-pan axis — Impulse Tracker adds it to the
+     * voice's pan and leaves the channel's alone (IT_MUSIC.ASM
+     * InitPlayInstrument), so the next note starts from the lane again.
+     * Rounded, not truncated: a twelve-tone key sits between the grid's steps,
+     * and an exact 4 must not come out 3. */
+    voice->pitchPanBias = inst->pitchPanSeparation != 0
+        ? js_round((noteVal - (inst->pitchPanCentre + inst->dPitchPanCentre)) / 4096.0
+                   * inst->pitchPanSeparation * 6.0)
+        : 0.0;
 
     seed->present = false;
     seed->pan = 0;
@@ -617,18 +772,13 @@ static void trigger_note_seed(TaudEngine *e, TaudVoice *voice, double noteVal, i
                 te_apply_note_elevation(e, voice, inst_default_elevation(inst));
             }
         }
-        if (inst->pitchPanSeparation != 0) {
-            double noteDelta = (noteVal - (inst->pitchPanCentre + inst->dPitchPanCentre)) / 4096.0;
-            double panShift = trunc(noteDelta * inst->pitchPanSeparation * 4.0);
-            te_apply_note_pan_slide(e, voice, panShift);
-            seed->present = true;
-        }
         seed->pan = voice->notePan;
         seed->elevation = voice->noteElevation;
     }
     voice->currentCutoff = voice->activeDefaultCutoff;
     voice->currentResonance = voice->activeDefaultResonance;
     voice->filterY1 = 0.0; voice->filterY2 = 0.0; voice->filterX1 = 0.0; voice->filterX2 = 0.0;
+    if (voice->harm != NULL) voice->harm->epoch = 0;    /* the harmonic filter, as the voice's own */
     voice->filterCutoffCached = -1;
     voice->filterResonanceCached = -1;
     voice->sfCents = NAN; voice->sfCentsLeft = 0; voice->sfQLeft = 0; /* a new note's filter lands at once */
@@ -685,9 +835,11 @@ static void trigger_note_seed(TaudEngine *e, TaudVoice *voice, double noteVal, i
     } else {
         voice->formant = NULL;
     }
-    if (voice->vibratoRetrig) voice->vibratoLfoPos = 0;
-    if (voice->tremoloRetrig) voice->tremoloLfoPos = 0;
-    if (voice->panbrelloRetrig) voice->panbrelloLfoPos = 0;
+    /* A restart sets smooth random out from the middle line again, as it
+     * puts every other shape back at its start. */
+    if (voice->vibratoRetrig) { voice->vibratoLfoPos = 0; memset(&voice->vibratoSmooth, 0, sizeof voice->vibratoSmooth); }
+    if (voice->tremoloRetrig) { voice->tremoloLfoPos = 0; memset(&voice->tremoloSmooth, 0, sizeof voice->tremoloSmooth); }
+    if (voice->panbrelloRetrig) { voice->panbrelloLfoPos = 0; memset(&voice->panbrelloSmooth, 0, sizeof voice->panbrelloSmooth); }
 }
 
 /* What a trigger of (instId, note) sounds on the foreground voice: only an FM
@@ -743,12 +895,12 @@ static void apply_dup_action(TaudEngine *e, TaudVoice *v, bool isFg, int channel
          * through a ghost, since the note is about to reuse it — as a New
          * Note Action's cut is. */
         TaudVoice *r = isFg ? ghost_rig(e, v, channel) : v;
-        if (r != NULL) te_start_cut_ramp(e, r);
+        if (r != NULL) { te_release_fire(e, r); te_start_cut_ramp(e, r); }
         if (isFg) { v->active = false; te_cap_background_voices(e); }
         break;
     }
-    case 1: v->keyOff = true; te_apply_key_lift(v, existInst); break;
-    case 2: v->noteFading = true; break;
+    case 1: te_release_fire(e, v); v->keyOff = true; te_apply_key_lift(v, existInst); break;
+    case 2: te_release_fire(e, v); v->noteFading = true; break;
     default: break;
     }
 }
@@ -843,6 +995,7 @@ static TaudVoice *ghost_voice(TaudEngine *e, const TaudVoice *src, int channel)
     v->fadeoutMixStep = src->fadeoutMixStep;
     v->autoVibPhase = src->autoVibPhase;
     v->autoVibTicksSinceTrigger = src->autoVibTicksSinceTrigger;
+    v->autoVibSmooth = src->autoVibSmooth;
     v->currentCutoff = src->currentCutoff;
     v->currentResonance = src->currentResonance;
     v->filterSfMode = src->filterSfMode;
@@ -851,6 +1004,14 @@ static TaudVoice *ghost_voice(TaudEngine *e, const TaudVoice *src, int channel)
     v->filterB0 = src->filterB0;
     v->filterB1 = src->filterB1;
     v->filterY1 = src->filterY1;
+    /* The note's harmonic filter goes on with it; the lane's voice takes the
+     * ghost's (cleared) for whatever it plays next. */
+    {
+        struct TaudHarmVoice *h = v->harm;
+        v->harm = src->harm;
+        ((TaudVoice *)src)->harm = h;
+        if (h != NULL) h->epoch = 0;
+    }
     v->filterY2 = src->filterY2;
     v->filterIsBiquad = src->filterIsBiquad;
     v->filterBqB02 = src->filterBqB02;
@@ -867,6 +1028,7 @@ static TaudVoice *ghost_voice(TaudEngine *e, const TaudVoice *src, int channel)
     v->sfQIncr = src->sfQIncr; v->sfQLeft = src->sfQLeft; v->sfQAim = src->sfQAim;
     v->randomVolBias = src->randomVolBias;
     v->randomPanBias = src->randomPanBias;
+    v->pitchPanBias = src->pitchPanBias;
     v->panbrelloOffset = src->panbrelloOffset;
     v->noteVal = src->noteVal;
     v->basePitch = src->basePitch;
@@ -898,6 +1060,10 @@ static TaudVoice *ghost_voice(TaudEngine *e, const TaudVoice *src, int channel)
     v->activeSampleDetune = src->activeSampleDetune;
     v->pitchExcess = src->pitchExcess;
     v->activeLoopMode = src->activeLoopMode;
+    v->loopList = src->loopList;
+    v->loopIdx = src->loopIdx;
+    v->loopLeft = src->loopLeft;
+    v->loopReleased = src->loopReleased;
     v->funkWindow = src->funkWindow;
     v->modFunkWindow = src->modFunkWindow;
     v->activeVibratoSpeed = src->activeVibratoSpeed;
@@ -929,6 +1095,15 @@ static TaudVoice *ghost_voice(TaudEngine *e, const TaudVoice *src, int channel)
     v->activeDefaultCutoff = src->activeDefaultCutoff;
     v->activeDefaultResonance = src->activeDefaultResonance;
     v->activeAttenGain = src->activeAttenGain;
+    /* The note's release goes with it (§9.22): ghost_rig disarms the lane. */
+    v->relArmed = src->relArmed;
+    v->relInst = src->relInst;
+    v->relFlags = src->relFlags;
+    v->relDecay = src->relDecay;
+    v->relVol = src->relVol;
+    v->relNote = src->relNote;
+    v->relBase = src->relBase;
+    v->relHeld = src->relHeld;
     /* An OPL channel is the voice's whole sound and state: the ghost takes a
      * copy, clock and envelopes and all. A formant ghost keeps saying the
      * syllable it was saying, into its coda once released. */
@@ -947,6 +1122,7 @@ static TaudVoice *ghost_rig(TaudEngine *e, TaudVoice *voice, int channel)
     int k;
     if (bg == NULL) return NULL;
     te_bg_push(e, bg);
+    voice->relArmed = false;   /* the ghost has the note now, and its release */
     rig = voice->fmRig;
     if (rig == NULL) return bg;
     copy = &bg->rigStore;
@@ -975,11 +1151,15 @@ static TaudVoice *ghost_rig(TaudEngine *e, TaudVoice *voice, int channel)
 /* Apply New Note Action `nna` to a freshly spawned ghost. */
 static void release_ghost(TaudEngine *e, TaudVoice *bg, int nna)
 {
+    /* The note's key has left the lane, whatever happens to its sound. */
+    te_release_key(e, bg);
     if (nna == 1) {
+        te_release_fire(e, bg);
         te_start_cut_ramp(e, bg);
     } else if (nna == 0 || nna == 4) {
         te_key_off(e, bg, false);
     } else if (nna == 3) {
+        te_release_fire(e, bg);
         bg->noteFading = true;
     }
 }
@@ -1014,13 +1194,17 @@ static bool hand_off_one(TaudEngine *e, TaudVoice *v, int vi, int override)
     const TaudInst *inst = &e->instruments[v->instrumentId];
     TaudVoice *bg;
     int nna;
+    bool armed;
     if (!inst_retrig_follows_nna(inst)) return false;
     nna = override >= 0 ? override : inst_new_note_action(inst);
     /* An OPL or PSG note cut by a note of its own instrument is the chip
      * keying the same channel on again: no ghost — the plain restart. */
     if (nna == 1 && (v->opl != NULL || v->psg != NULL) && v->fmRig == NULL) return false;
+    armed = v->relArmed;
     bg = ghost_rig(e, v, vi);
     if (bg != NULL) release_ghost(e, bg, nna);
+    /* …and the note restarted is struck afresh: its own release, held from now. */
+    if (armed) { v->relArmed = true; v->relHeld = 0.0; }
     v->retrigFresh = true;
     v->attackRampSamples = inst_is_chip(inst) ? 0 : e->attackRampSamples;
     return true;
@@ -1054,24 +1238,26 @@ void te_retrig_hand_off(TaudEngine *e, TaudVoice *voice, int vi)
 
 void te_apply_past_note_action(TaudEngine *e, int channel, int action)
 {
-    int i;
+    /* Only the ghosts there were: a release these let go is a ghost of the
+     * lane too, and starts after them (§9.22). */
+    int i, n = e->bgCount;
     switch (action) {
     case 0:
         /* Ramped out, as every cut is; an FM operand ends with its carrier. */
-        for (i = 0; i < e->bgCount; i++) {
+        for (i = 0; i < n; i++) {
             TaudVoice *bg = e->bg[i];
-            if (bg->sourceChannel == channel && !bg->fmOperator) te_start_cut_ramp(e, bg);
+            if (bg->sourceChannel == channel && !bg->fmOperator) { te_release_fire(e, bg); te_start_cut_ramp(e, bg); }
         }
         break;
     case 1:
-        for (i = 0; i < e->bgCount; i++) {
+        for (i = 0; i < n; i++) {
             TaudVoice *bg = e->bg[i];
             if (bg->sourceChannel == channel) te_key_off(e, bg, false);
         }
         break;
     case 2:
-        for (i = 0; i < e->bgCount; i++) {
-            if (e->bg[i]->sourceChannel == channel) e->bg[i]->noteFading = true;
+        for (i = 0; i < n; i++) {
+            if (e->bg[i]->sourceChannel == channel) { te_release_fire(e, e->bg[i]); e->bg[i]->noteFading = true; }
         }
         break;
     default:

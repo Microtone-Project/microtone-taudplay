@@ -227,6 +227,34 @@ static double ghost_channel(TaudEngine *e, TaudVoice *v, TaudInst *inst, int int
     return g;
 }
 
+/* A loop list's crossfade (§8.2 "Loop crossfades"): true while the current
+ * loop is a forward one with a crossfade and this pass will jump — its
+ * repeats not spent, no funk window moving the loop. */
+static inline bool loop_xfade_live(const TaudVoice *v, const TaudInst *inst)
+{
+    const TaudLoop *L;
+    if (v->loopList == NULL || v->loopIdx >= v->loopList->n || v->loopLeft == 0) return false;
+    L = &v->loopList->loops[v->loopIdx];
+    return L->xfade > 0 && v->forward && (v->activeLoopMode & 3) == 1 &&
+        v->funkPos < 0 && v->funkWindow < 0 && !te_is_ext_funk_op(inst->modOpExt);
+}
+
+/* The read at the voice's position with the crossfade mixed in: inside the
+ * last `xfade` frames before the loop's end, the frames one loop length back
+ * come in, linearly or at equal power, reaching them whole at the end —
+ * where the jump lands. */
+static double loop_xfade_mix(TaudEngine *e, TaudVoice *v, TaudInst *inst, int interpMode,
+                             int sampleLen, int binMax, uint32_t basePtr, int *dpcm, double sample)
+{
+    const TaudLoop *L = &v->loopList->loops[v->loopIdx];
+    double x0 = (double)(L->end - L->xfade), w, ghost;
+    if (!(v->samplePos >= x0 && v->samplePos < L->end)) return sample;
+    w = (v->samplePos - x0) / L->xfade;
+    ghost = ghost_channel(e, v, inst, interpMode, sampleLen, binMax, basePtr, dpcm, -(L->end - L->start));
+    if (L->xfadePower) return sample * sqrt(1.0 - w) + ghost * sqrt(w);
+    return sample * (1.0 - w) + ghost * w;
+}
+
 static void begin_ramp_out(TaudVoice *v, int samples)
 {
     if (v->rampOutSamples > 0) return;
@@ -238,22 +266,41 @@ static void begin_ramp_out(TaudVoice *v, int samples)
 void te_start_ramp_out(TaudEngine *e, TaudVoice *v) { begin_ramp_out(v, e->rampOutSamples); }
 void te_start_cut_ramp(TaudEngine *e, TaudVoice *v) { begin_ramp_out(v, e->attackRampSamples); }
 
+/* A loop list's voice at its current loop's end (§8.2 "Loop lists"): true
+ * when the loop's repeats have run out and the playhead goes on past it
+ * (te_loops_spent has moved the voice on); false = loop as ever. */
+static inline bool loop_goes_on(TaudVoice *v)
+{
+    if (v->loopList == NULL || v->loopLeft < 0) return false;
+    if (v->loopLeft > 0) { v->loopLeft--; return false; }
+    te_loops_spent(v);
+    return true;
+}
+
+/* A loop list's voice at the first step after its note's release. */
+static inline void loop_release_check(TaudVoice *v)
+{
+    if (v->loopList != NULL && v->keyOff && !v->loopReleased) te_loops_release(v);
+}
+
 /* advance_sample_pos where there is no funk window and no extended funk: the
  * loop is the sample's own, and this is the arithmetic below with the
  * windows' bookkeeping left out — the path nearly every fetch takes (an FM
  * rack's operators take it several times an output sample). */
 static inline void advance_plain(TaudEngine *e, TaudVoice *v, int sampleLen, double step)
 {
-    double start = v->activeSampleLoopStart;
-    double end = dmax(v->activeSampleLoopEnd, 1.0);
+    double start, end;
+    loop_release_check(v);
+    start = v->activeSampleLoopStart;
+    end = dmax(v->activeSampleLoopEnd, 1.0);
     if (v->forward) {
         int mode;
         v->samplePos += step;
         mode = ((v->activeLoopMode & 0x04) != 0 && v->keyOff) ? 0 : v->activeLoopMode & 3;
         if (mode == 1) {
-            if (v->samplePos >= end) v->samplePos -= dmax(end - start, 1.0);
+            if (v->samplePos >= end && !loop_goes_on(v)) v->samplePos -= dmax(end - start, 1.0);
         } else if (mode == 2) {
-            if (v->samplePos >= end) { v->samplePos = end; v->forward = false; }
+            if (v->samplePos >= end && !loop_goes_on(v)) { v->samplePos = end; v->forward = false; }
         } else if (v->samplePos >= sampleLen) {
             v->samplePos = dmax(sampleLen - 1, 0.0);
             te_start_ramp_out(e, v);
@@ -275,6 +322,7 @@ static void advance_sample_pos(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
         advance_plain(e, v, sampleLen, step);
         return;
     }
+    loop_release_check(v);
 
     zWindowed = v->funkPos >= 0 || v->funkWindow >= 0;
     zLoopStart = v->funkWindow >= 0 ? v->funkWindow : v->activeSampleLoopStart;
@@ -304,7 +352,7 @@ static void advance_sample_pos(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
             }
             break;
         case 1:
-            if (v->samplePos >= loopEnd) {
+            if (v->samplePos >= loopEnd && !loop_goes_on(v)) {
                 double overshoot = v->samplePos - loopEnd;
                 if (extWindowed) {
                     double prevWindow = extLoopStart;
@@ -322,7 +370,7 @@ static void advance_sample_pos(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
             }
             break;
         case 2:
-            if (v->samplePos >= loopEnd) { v->samplePos = loopEnd; v->forward = false; }
+            if (v->samplePos >= loopEnd && !loop_goes_on(v)) { v->samplePos = loopEnd; v->forward = false; }
             break;
         }
     } else {
@@ -353,6 +401,10 @@ void te_fetch_tracker_sample_stereo(TaudEngine *e, TaudVoice *v, TaudInst *inst,
     sampleLen = imax(v->activeSampleLength, 1);
     out[0] = interpolate_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr, &v->nesDpcmCounter);
     out[1] = interpolate_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeChanPtr2, &v->right.nesDpcmCounter);
+    if (loop_xfade_live(v, inst)) {
+        out[0] = loop_xfade_mix(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr, &v->nesDpcmCounter, out[0]);
+        out[1] = loop_xfade_mix(e, v, inst, interpMode, sampleLen, binMax, v->activeChanPtr2, &v->right.nesDpcmCounter, out[1]);
+    }
     if (v->funkXfade > 0) {
         double w = (double)v->funkXfade / v->funkXfadeLen;
         out[0] = ghost_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr,
@@ -398,6 +450,9 @@ double te_fetch_tracker_sample(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
     keepPos = v->samplePos;
     if (posOffset != 0) v->samplePos = wrap_read_pos(v, keepPos + posOffset, sampleLen);
     sample = interpolate_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr, &v->nesDpcmCounter);
+    if (loop_xfade_live(v, inst)) {
+        sample = loop_xfade_mix(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr, &v->nesDpcmCounter, sample);
+    }
     if (v->funkXfade > 0) {
         double w = (double)v->funkXfade / v->funkXfadeLen;
         sample = ghost_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr,
@@ -433,6 +488,9 @@ double te_fetch_tracker_sample_sub(TaudEngine *e, TaudVoice *v, TaudInst *inst, 
     keepPos = v->samplePos;
     if (posOffset != 0) v->samplePos = wrap_read_pos(v, keepPos + posOffset, sampleLen);
     sample = interpolate_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr, &v->nesDpcmCounter);
+    if (loop_xfade_live(v, inst)) {
+        sample = loop_xfade_mix(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr, &v->nesDpcmCounter, sample);
+    }
     if (v->funkXfade > 0) {
         double w = (double)v->funkXfade / v->funkXfadeLen;
         sample = ghost_channel(e, v, inst, interpMode, sampleLen, binMax, v->activeSamplePtr,
@@ -455,7 +513,7 @@ double te_fetch_tracker_sample_sub(TaudEngine *e, TaudVoice *v, TaudInst *inst, 
 
 /* One sub-step of an FM operator (fm.c), the common case written out: the
  * Hermite over a plain sample, every tap inside it, no crossfade under
- * way, no funk window, not ramping out. It is te_fetch_tracker_sample_sub
+ * way (a loop's included), no funk window, not ramping out. It is te_fetch_tracker_sample_sub
  * with the branches that case never takes left out — the same arithmetic in
  * the same order, so the same bits — and anything else goes to that. A rack
  * reads several operators several times an output sample, and the generic
@@ -465,7 +523,8 @@ double te_fetch_operator_sub(TaudEngine *e, TaudVoice *v, TaudInst *inst, int in
 {
     if (interpMode == INTERP_DEFAULT && inst->index != 0 && v->rampOutSamples <= 0 &&
         v->funkXfade == 0 && v->modFunkXfade == 0 && v->modXfade == 0 &&
-        v->funkPos < 0 && v->funkWindow < 0 && !te_is_ext_funk_op(inst->modOpExt) && plain_fetch_only(v, inst)) {
+        v->funkPos < 0 && v->funkWindow < 0 && !te_is_ext_funk_op(inst->modOpExt) && plain_fetch_only(v, inst) &&
+        !loop_xfade_live(v, inst)) {
         int sampleLen = imax(v->activeSampleLength, 1);
         double pos = posOffset != 0 ? wrap_read_pos(v, v->samplePos + posOffset, sampleLen) : v->samplePos;
         int i0 = iclamp((int)trunc(dclamp(pos, -2147483648.0, 2147483647.0)), 0, sampleLen - 1);
@@ -518,6 +577,7 @@ void te_start_fast_fade(TaudEngine *e, TaudVoice *v)
 {
     double ticks;
     if (!v->active) return;
+    te_release_fire(e, v);
     v->noteFading = true;
     ticks = dmax(FAST_FADE_SEC * TE_TICK_BPM(e) * 0.4, 1.0);
     v->activeFadeoutStep = (int)dmin(dmax(js_round(1024.0 / ticks), 1), 0xfff);

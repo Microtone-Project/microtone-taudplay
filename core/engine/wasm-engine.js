@@ -26,7 +26,7 @@
 
 import { instantiateEngine } from "./wasm-module.js";
 import {
-  SAMPLE_BIN_TOTAL, SAMPLING_RATE, TRACKER_CHUNK, MAX_VOICES, NUM_VOICES, CUE_BYTES, CUE_BYTES_64,
+  imagePoolSize, SAMPLING_RATE, TRACKER_CHUNK, MAX_VOICES, NUM_VOICES, CUE_BYTES, CUE_BYTES_64,
   JAM_VOICES, JAM_VOICE_BASE, TOTAL_VOICES,
 } from "./constants.js";
 import { engineSeed } from "./rng.js";
@@ -502,13 +502,14 @@ export class WasmTaudEngine {
 
   // ── content upload ──
 
-  /** Install a DECOMPRESSED sample+instrument image: 8 MB of samples, then up
-   *  to 1024 256-byte instrument records. Returns the bytes taken (0 when the
-   *  image is too short to be one). */
+  /** Install a DECOMPRESSED sample+instrument image: a pool of 8…256 MiB
+   *  (imagePoolSize), then up to 1024 256-byte instrument records. Returns the
+   *  bytes taken (0 when the image is too short to be one). */
   uploadSampleInstBlob(image) {
     const x = this._x;
-    if (image.length < SAMPLE_BIN_TOTAL + 65536) return 0;
-    let n = SAMPLE_BIN_TOTAL;
+    const poolSize = imagePoolSize(image.length);
+    if (image.length < poolSize + 65536) return 0;
+    let n = poolSize;
     while (n > 0 && image[n - 1] === 0) n--;
     let pool = 0;
     if (n > 0) {
@@ -516,8 +517,8 @@ export class WasmTaudEngine {
       if (!pool) throw new Error("taud engine: out of memory");
       this._u8().set(image.subarray(0, n), pool);
     }
-    const instCount = Math.min(1024, Math.trunc((image.length - SAMPLE_BIN_TOTAL) / 256));
-    const inst = this._put(image.subarray(SAMPLE_BIN_TOTAL, SAMPLE_BIN_TOTAL + instCount * 256));
+    const instCount = Math.min(1024, Math.trunc((image.length - poolSize) / 256));
+    const inst = this._put(image.subarray(poolSize, poolSize + instCount * 256));
     x.tw_upload_sample_inst(this._e, pool, n, inst, instCount);
     return image.length;
   }
@@ -607,6 +608,30 @@ export class WasmTaudEngine {
     const n = bytes ? bytes.length : 0;
     this._x.tw_set_pitch_ext(this._e, n > 0 ? this._put(bytes) : 0, n);
     if (this._x.tw_oom(this._e)) throw new Error("taud engine: out of memory");
+  }
+
+  /** The samples' loop lists: the whole `ILup` payload (file format §9.23),
+   *  or null / empty for none. Attached now, and again whenever an
+   *  instrument's record or patch list is uploaded; a note already sounding
+   *  keeps the list it was struck with. */
+  setLoops(bytes) {
+    const n = bytes ? bytes.length : 0;
+    this._x.tw_set_loops(this._e, n > 0 ? this._put(bytes) : 0, n);
+    if (this._x.tw_oom(this._e)) throw new Error("taud engine: out of memory");
+  }
+
+  /** The instruments' release triggers: the whole `IRel` payload (file format
+   *  §9.22) and the `INam` payload its guards are read against, or null /
+   *  empty for none. An entry whose guard the names do not match is left
+   *  out; a note already struck keeps the release it was struck with. */
+  setReleases(bytes, names) {
+    const n = bytes ? bytes.length : 0, m = names ? names.length : 0;
+    if (n === 0) { this._x.tw_set_releases(this._e, 0, 0, 0, 0); return; }
+    const both = new Uint8Array(n + m);
+    both.set(bytes, 0);
+    if (m > 0) both.set(names, n);
+    const p = this._put(both);
+    this._x.tw_set_releases(this._e, p, n, p + n, m);
   }
 
   /** The project's lyrics: decoded `ILyr` entries, replacing what was there.

@@ -54,6 +54,7 @@ static void apply_instrument_change(TaudEngine *e, TaudVoice *v, const TaudInst 
     const TaudInst *formantChip;
     const TaudFormantPatch *tract;
     te_apply_active_sample(v, newInst, newPatch);
+    te_loops_start(v);
     /* A formant instrument sung from a chip instrument takes the chip's C2SPD
      * where its sample's rate would be, as on a trigger (trigger.c). */
     formantChip = newInst->formant != NULL ? te_formant_chip_source(e, newInst) : NULL;
@@ -156,6 +157,7 @@ static void defer_note(TaudVoice *v, int tick, int note)
     v->delayedNote = note;
     v->delayedInst = 0;
     v->delayedVol = -1;
+    v->delayedPanVal = -1;
 }
 
 void te_apply_tracker_row(TaudEngine *e)
@@ -247,6 +249,7 @@ void te_apply_tracker_row(TaudEngine *e)
         voice->tremoloActive = false;
         voice->panbrelloActive = false;
         voice->retrigActive = false;
+        te_release_follow_row_start(e, vi);
         voice->tempoSlideDir = 0;
         voice->wSlideDir = 0;
         voice->volColSlideUp = 0; voice->volColSlideDown = 0;
@@ -264,7 +267,15 @@ void te_apply_tracker_row(TaudEngine *e)
         sArg = s_delay_arg(e, row);
         sDelayTick = sArg < 0 ? 0 : (sArg >> 8) & 0xf;
 
-        if (note == 0x0000) {
+        /* A pattern delay's repetition re-runs the row's tick-0 events but
+         * strikes nothing (spec §2.1 step 1; Schism's start_note is the
+         * first tick of a NEW row only, FT2 reads notes only when its delay
+         * counter is 0): no note, sentinel, interrupt or instrument byte acts
+         * again. A delayed note is the exception — S $Dx re-fires on every
+         * repetition — and so is the row's S $D0ny action, a tick event. */
+        if (e->patternDelayActive && sDelayTick == 0) {
+            schedule_dxny_action(voice, sArg, sDelayTick);
+        } else if (note == 0x0000) {
             bool pitchFx = row->effect == OP_E || row->effect == OP_F || row->effect == OP_G;
             if (row->instrment != 0 && pitchFx && voice->noteVal >= 0x20) {
                 int trigVol = row->volumeEff == 0 ? row->volume : -1;
@@ -287,6 +298,7 @@ void te_apply_tracker_row(TaudEngine *e)
         } else if (note == 0x0002) {
             if (sDelayTick > 0) defer_note(voice, sDelayTick, 0x0002);
             else {
+                te_release_fire(e, voice);
                 te_start_cut_ramp(e, voice);
                 te_cut_layer_children(e, vi);
             }
@@ -297,7 +309,7 @@ void te_apply_tracker_row(TaudEngine *e)
             schedule_dxny_action(voice, sArg, sDelayTick);
         } else if (note == 0x0003) {
             if (sDelayTick > 0) defer_note(voice, sDelayTick, 0x0003);
-            else voice->noteFading = true;
+            else { te_release_fire(e, voice); voice->noteFading = true; }
             schedule_dxny_action(voice, sArg, sDelayTick);
         } else if (note >= 0x0005 && note <= 0x000f) {
             /* reserved sentinel range */
@@ -315,6 +327,7 @@ void te_apply_tracker_row(TaudEngine *e)
                 voice->tonePortaTarget = voice->metaForeground && voice->layerFixedNote >= 0
                     ? -1
                     : dclamp(note + voice->metaForegroundDetune, 0x20, 0xffff);
+                te_release_follow_glide(e, vi, note);
                 if (row->instrment != 0 && !inst_is_meta(&e->instruments[row->instrment])) {
                     bool mayCarry = !voice->keyOff && !voice->noteFading && row->instrment == voice->instrumentId;
                     const TaudInst *newInst;
@@ -327,6 +340,12 @@ void te_apply_tracker_row(TaudEngine *e)
                 /* A glide triggers nothing, but its row's S $Dxny action is
                  * still the row's: $n, $y ticks after tick $x. */
                 schedule_dxny_action(voice, sArg, sDelayTick);
+            } else if (toneG && row->instrment == 0 && te_release_following(e, vi)) {
+                /* The lane's note was let go, and sounds on through its
+                 * release (§5.10): a portamento of that note, which bends
+                 * the release and strikes nothing. */
+                te_release_follow_glide(e, vi, note);
+                schedule_dxny_action(voice, sArg, sDelayTick);
             } else if (sDelayTick > 0) {
                 /* Only a delay defers: S $D0ny triggers now, as a sentinel's
                  * does, and its action is scheduled below — deferred to tick 0
@@ -335,6 +354,8 @@ void te_apply_tracker_row(TaudEngine *e)
                 voice->delayedNote = note;
                 voice->delayedInst = row->instrment;
                 voice->delayedVol = row->volumeEff == 0 ? row->volume : -1;
+                voice->delayedPanVal = row->panEff != 0 ? -1 : e->ts_wideCells ? row->azimuth : row->pan;
+                voice->delayedPanEl = row->elevation;
                 voice->delayedGlide = toneG; /* a G/L on a silent lane: a glide's trigger (lyrics) */
                 schedule_dxny_action(voice, sArg, sDelayTick);
             } else {
@@ -359,8 +380,10 @@ void te_apply_tracker_row(TaudEngine *e)
             else if (row->effect2 == OP_COLON && row->effect != OP_COLON) { ext1 = row->effectArg2; hasExt1 = true; }
         }
         te_apply_effect_row(e, voice, vi, row->effect, row->effectArg, ext1, hasExt1);
+        te_release_follow_effect(e, voice, vi, row->effect);
         if (e->ts_wideCells && row->effect2 != 0) {
             te_apply_effect_row(e, voice, vi, row->effect2, row->effectArg2, ext2, hasExt2);
+            te_release_follow_effect(e, voice, vi, row->effect2);
         }
 
         /* The row's pan reaches the lane's layer children now, not at the

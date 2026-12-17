@@ -42,9 +42,14 @@ void te_voice_init(TaudVoice *v)
 {
     bool pooled = v->pooled;
     TaudVoice *nextFree = v->nextFree;
+    struct TaudHarmVoice *harm = v->harm;
     memset(v, 0, sizeof *v);
     v->pooled = pooled;
     v->nextFree = nextFree;
+    /* The harmonic filter's state is the voice OBJECT's allocation, kept for
+     * its next note and cleared before that note is filtered. */
+    v->harm = harm;
+    if (harm != NULL) harm->epoch = 0;
 
     v->playbackRate = 1.0;
     v->currentPlaybackRate = 1.0;
@@ -105,6 +110,7 @@ void te_voice_init(TaudVoice *v)
     v->panbrelloRetrig = true;
     v->noteDelayTick = -1;
     v->delayedVol = -1;
+    v->delayedPanVal = -1;
     v->delayedGlide = false;
     v->noteActionTick = -1;
     v->delayedAction = -1;
@@ -585,6 +591,7 @@ void te_upload_instrument_patches(TaudEngine *e, int slot, const uint8_t *bytes,
     inst->patchMode = mode == PATCH_MODE_ROUND_ROBIN || mode == PATCH_MODE_RANDOM ? mode : PATCH_MODE_FIRST;
     if (n < 0) e->oom = true;
     te_apply_pitch_ext(e, inst);
+    te_apply_loops(e, inst);
     te_reset_patch_turns(e, inst);
 }
 
@@ -786,7 +793,12 @@ void te_reset_play_state(TaudEngine *e)
     e->pendingInterrupts = 0;
     memset(e->interruptArgs, 0, sizeof e->interruptArgs);
     /* A play starts AT its levels: nothing glides in from the last one. */
-    for (i = 0; i < TOTAL_VOICES; i++) { e->voices[i].active = false; e->voices[i].faderCur = NAN; }
+    for (i = 0; i < TOTAL_VOICES; i++) {
+        e->voices[i].active = false;
+        e->voices[i].faderCur = NAN;
+        e->voices[i].relArmed = false;
+    }
+    e->releaseCapDue = false;
     e->gvolGlide.cur = NAN;
     e->mvolGlide.cur = NAN;
     e->masterGlide.cur = NAN;
@@ -863,6 +875,7 @@ void te_play(TaudEngine *e)
 void te_silence_song_voices(TaudEngine *e, bool ramp)
 {
     int i;
+    te_release_disarm_range(e, 0, JAM_VOICE_BASE - 1);
     for (i = 0; i < JAM_VOICE_BASE; i++) {
         TaudVoice *v = &e->voices[i];
         if (!v->active) continue;
@@ -1053,8 +1066,14 @@ void te_engine_free(TaudEngine *e)
     free(e->sharedBlank[1]);
     for (i = 0; i < CUE_BLOCKS; i++) free(e->cueBlocks[i]);
     free(e->bg);
+    for (i = 0; i < TOTAL_VOICES; i++) te_harm_free(e->voices[i].harm);
     c = e->chunks;
-    while (c != NULL) { TaudVoiceChunk *n = c->next; free(c); c = n; }
+    while (c != NULL) {
+        TaudVoiceChunk *n = c->next;
+        for (i = 0; i < c->count; i++) te_harm_free(c->voices[i].harm);
+        free(c);
+        c = n;
+    }
     free(e->spatial);
     free(e->analysisBus);
     free(e->analysisTap);
@@ -1071,6 +1090,7 @@ void te_engine_free(TaudEngine *e)
     free(e->ownPool);
     free(e->ownImix);
     te_pitch_ext_free(e);
+    te_loops_free(e);
     te_lyrics_free(e->ownLyrics, e->ownLyricCount);
     free(e);
 }

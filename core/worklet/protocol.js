@@ -40,6 +40,8 @@ export const CMD = Object.freeze({
   SET_IMIX: "setImix",                             // {blocks} — item 217, the instruments' IMix chains
   SET_IMIX_METER: "setImixMeter",                  // {ph, slot, seat} — item 217 Mixing-tab tap (slot < 0 = off), one per split pane
   SET_PITCH_EXT: "setPitchExt",                    // {bytes} — the instruments' IPit payload (§9.18), or null
+  SET_LOOPS: "setLoops",                           // {bytes} — the samples' ILup payload (§9.23), or null
+  SET_RELEASES: "setReleases",                     // {bytes, names} — the IRel payload (§9.22) + the INam it is guarded by, or null
   SET_LYRICS: "setLyrics",                         // {entries} — item 280, the lyric instruments' ILyr entries
   PLAY: "play",                                    // {ph}
   STOP: "stop",                                    // {ph}
@@ -303,7 +305,10 @@ export const SNAP_IM_TSH1 = SNAP_IM_STAGE_RINGS + IMX_TAP_STAGES.length * IMX_RI
 // …then the expander's deepest gain (dB, ≤ 0) and its loudest detector level.
 export const SNAP_IM_EXPD_GR = SNAP_IM_TSH1 + IMX_TSH_MAX_BANDS;
 export const SNAP_IM_EXPD_LVL = SNAP_IM_EXPD_GR + 1;
-export const SNAP_IM_STRIDE = SNAP_IM_EXPD_LVL + 1;
+// The harmonic filter (item 411): the root of the newest note on the bus, Hz
+// (0 = none). Its input — the voices, dry — is the IMX_HARM stage ring.
+export const SNAP_IM_HARM_ROOT = SNAP_IM_EXPD_LVL + 1;
+export const SNAP_IM_STRIDE = SNAP_IM_HARM_ROOT + 1;
 export const SNAP_IM_SEATS = IMX_METER_SEATS;
 
 // ── Envelope playheads (and what each voice sounds), after the Mixing-tab blocks ──
