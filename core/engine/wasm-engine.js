@@ -634,6 +634,29 @@ export class WasmTaudEngine {
     this._x.tw_set_releases(this._e, p, n, p + n, m);
   }
 
+  /** What the instruments make of their lanes' controllers: the whole `IMod`
+   *  payload (file format §9.25) and the `INam` payload its guards are read
+   *  against, or null / empty for none. An entry whose guard the names do not
+   *  match is left out. */
+  setInstMods(bytes, names) {
+    const n = bytes ? bytes.length : 0, m = names ? names.length : 0;
+    if (n === 0) { this._x.tw_set_mods(this._e, 0, 0, 0, 0); return; }
+    const both = new Uint8Array(n + m);
+    both.set(bytes, 0);
+    if (m > 0) both.set(names, n);
+    const p = this._put(both);
+    this._x.tw_set_mods(this._e, p, n, p + n, m);
+    if (this._x.tw_oom(this._e)) throw new Error("taud engine: out of memory");
+  }
+
+  /** The project's effectors, the commands a … z: the whole `PEfc` payload (file
+   *  format §9.26), or null / empty for none. */
+  setEffectors(bytes) {
+    const n = bytes ? bytes.length : 0;
+    this._x.tw_set_effectors(this._e, n > 0 ? this._put(bytes) : 0, n);
+    if (this._x.tw_oom(this._e)) throw new Error("taud engine: out of memory");
+  }
+
   /** The project's lyrics: decoded `ILyr` entries, replacing what was there.
    *  The first entry for an instrument wins; one without syllables is none. */
   setLyrics(entries) {
@@ -809,6 +832,12 @@ export class WasmTaudEngine {
     this._x.tw_jam_note(this._e, vi, note, inst, audition ? 1 : 0);
   }
 
+  /** An audition through effector `letter` (0…25), with an argument; `vol` −1 is
+   *  the instrument's own volume. A letter that is none plays the note plain. */
+  jamEffector(ph, vi, note, inst, letter, arg = 0, vol = -1) {
+    this._x.tw_jam_effector(this._e, vi, note, inst, vol, letter, arg);
+  }
+
   /** Preview the EXACT pooled sample `spec` names on voice `vi`:
    *  { ptr, len, rate, playStart?, loopStart, loopEnd, loopMode, detune?,
    *  chanPtr2?, chanMode? }. */
@@ -970,12 +999,13 @@ export class WasmTaudEngine {
   }
 
   /**
-   * Stem-export tap: an object with `add(voice, lane, frame, sample)`, or null.
+   * Stem-export tap: an object with `add(voice, lane, frame, sample, pan)`, or null.
    * While one is set the engine logs every voice's pre-pan mono contribution
    * to each frame of a chunk, and after the chunk they are handed to `add` in
    * the order the mixer made them. `voice` there is not an engine voice but a
    * stand-in carrying what a stem is routed by — displayInst, instrumentId,
-   * activePatchIndex — and whatever the tap memoises on it.
+   * activePatchIndex — and whatever the tap memoises on it. `pan` is the pan
+   * the voice was mixed at, 0…255 with its glide, or -1 off stereo.
    */
   get stemBus() { return this._stemBus; }
   set stemBus(bus) {
@@ -992,6 +1022,7 @@ export class WasmTaudEngine {
     const buf = x.memory.buffer;
     const ints = new Int32Array(buf, p, count * 8);
     const vals = new Float64Array(buf, p, count * 4);
+    const pans = new Float32Array(buf, p, count * 8);
     const bus = this._stemBus;
     const voices = this._stemVoices;
     for (let i = 0; i < count; i++) {
@@ -1005,7 +1036,7 @@ export class WasmTaudEngine {
         v = { displayInst: top, instrumentId: sub, activePatchIndex: patch, stemKey: -1, stemIndex: -1 };
         voices.set(key, v);
       }
-      bus.add(v, lane, ints[o], vals[i * 4 + 3]);
+      bus.add(v, lane, ints[o], vals[i * 4 + 3], pans[o + 5]);
     }
   }
 }

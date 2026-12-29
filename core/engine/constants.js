@@ -65,7 +65,7 @@ export const LINEAR_FREQ_C4_HZ = 261.6255653005986;
 export const TUNING_REF_C4_HZ = LINEAR_FREQ_C4_HZ;
 
 // Field defaults for a zero/blank song table — spec: "If zero, assume the
-// tracker default value". C9 @ 8363 Hz is the Amiga/tracker convention, which
+// tracker default value". C9 @ 8363 Hz is the format's convention, which
 // is NOT concert pitch: it puts A4 at 439.53 Hz, ~1.87 cents flat of 440. The
 // spec quotes 439.548 Hz for the reference tuning from the exact NTSC clock
 // ratio (3579545/428 = 8363.42 Hz); the format stores the rounded 8363.0, so
@@ -116,12 +116,12 @@ const SF_FILTER_GLIDE_SEC = 64 / 44100;
 // Pitch-glide budget (item 144). The per-sample pitch glide spreads a tick's
 // pitch change across the tick, which is what a CONTROL move wants — a vibrato
 // or an ordinary slide moves a cent or two per tick and the spreading is what
-// removes the staircase. An EVENT does not: an arpeggio step or a fast tone
-// portamento arriving is meant to be at its new pitch NOW, and a tick-long bend
-// across it is heard as a bend. So the glide's budget is (interval × time), not
-// time: a move this wide is given the whole tick, and anything wider gets
-// proportionally less of one (sampler.c pitchGlideSamples), never below the
-// attack ramp's ~⅔ ms. The figure is 25 cents — an eighth of a 12-TET semitone,
+// removes the staircase. A wide move does not: a tick-long bend across it is
+// heard as a bend. So the glide's budget is (interval × time), not time: a move
+// this wide is given the whole tick, and anything wider gets proportionally
+// less of one (sampler.c pitch_glide_samples), never below the attack ramp's
+// ~⅔ ms; a change of note (an arpeggio's step, a quick portamento's) gets that
+// share of its share, and a slide's step the whole tick (§8.8). The figure is 25 cents — an eighth of a 12-TET semitone,
 // wider than any vibrato or slide moves between ticks, narrower than the
 // smallest interval a listener would call a note change.
 //

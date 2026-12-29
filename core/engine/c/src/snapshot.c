@@ -22,13 +22,18 @@
  * fadeout, its mix volume and its lane's fader, clamped to 0…1. */
 static float voice_eff_volume_at(const TaudVoice *v, int fader)
 {
-    double effEnvVol = v->volEnvOn ? v->envVolMix : 1.0;
+    double effEnvVol = v->envVolMix;
     double faderGain = (255 - fader) / 255.0;
     double ev = effEnvVol * v->fadeoutMix * v->currentMixVolume * faderGain;
     return (float)(ev < 0 ? 0 : ev > 1 ? 1 : ev);
 }
 
-static float voice_eff_volume(const TaudVoice *v) { return voice_eff_volume_at(v, v->fader); }
+/* Lane vi's: that of the voice that speaks for it, through the lane's fader. */
+static float lane_eff_volume(const TaudEngine *e, int vi, const TaudVoice *v)
+{
+    const TaudVoice *s = te_display_voice(e, vi, v);
+    return s != NULL ? voice_eff_volume_at(s, v->fader) : 0.0f;
+}
 
 /* The fader the mixer hears a voice through: its own, or — a background voice
  * (a layer, an NNA ghost) — its lane's when that is lower (mixer.c's bgFader),
@@ -41,9 +46,13 @@ static int mixer_fader(const TaudEngine *e, const TaudVoice *v)
     return src != NULL && src->fader > v->fader ? src->fader : v->fader;
 }
 
+/* The pitch a voice sounds, to the sixteenth a wide cell's note has (a binary32
+ * holds all twenty bits): cut to its note word, a note standing exactly on a
+ * period of the Amiga periods notation read as off it. */
 static float voice_note(const TaudVoice *v)
 {
-    return (float)(js_toint32(v->renderPitch > 0 ? v->renderPitch : v->noteVal) & 0xffff);
+    double pitch = v->renderPitch > 0 ? v->renderPitch : v->noteVal;
+    return (float)(dclamp(js_round(pitch * 16.0), 0.0, 1048575.0) / 16.0);
 }
 
 /* The lane a voice sounds for, as a source of its own: a lane's own voice,
@@ -111,7 +120,7 @@ void te_fill_snapshot(TaudEngine *e, float *f)
         float *o = f + SNAP_HEADER_SIZE + vi * SNAP_VOICE_STRIDE;
         o[SNAP_V_ACTIVE] = v->active ? 1.0f : 0.0f;
         if (v->active) {
-            o[SNAP_V_EFF_VOL] = voice_eff_volume(v);
+            o[SNAP_V_EFF_VOL] = lane_eff_volume(e, vi, v);
             /* Where the lane SOUNDS: the sum the mixer pans by, and for a
              * metainstrument the mix-weighted mean of its layers. */
             o[SNAP_V_EFF_PAN] = (float)te_display_pan_byte(e, vi, v);
@@ -293,7 +302,7 @@ int te_get_fadeout_state(const TaudEngine *e, int slot, int *out, int cap)
          * as for its own record. */
         if (!v->active || !v->fadeoutOwn || (v->instrumentId != slot && v->displayInst != slot)) continue;
         out[n * 2] = v->activeFadeoutStep;
-        out[n * 2 + 1] = v->keyOff || v->noteFading;
+        out[n * 2 + 1] = te_fading(v);
         n++;
     }
     return n;

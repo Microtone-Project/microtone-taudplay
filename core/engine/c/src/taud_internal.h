@@ -53,6 +53,12 @@
  * samples at its default 44.1 kHz, carried as a time. */
 #define SF_FILTER_GLIDE_SEC (64.0 / 44100.0)
 #define PITCH_GLIDE_FULL_RATIO 0.014545334937523746
+/* How a tick's pitch move is spread over its samples (§8.8, TaudVoice.pitchGlide). */
+enum {
+    PITCH_GLIDE_MOVE = 0,       /* a modulation: the budget, interval x time */
+    PITCH_GLIDE_SLIDE,          /* a slide's step: the whole tick */
+    PITCH_GLIDE_NOTE            /* a change of note: as short as does not click */
+};
 
 /* The sample pool (item 427): 8, 16, 32, 64, 128 or 256 MiB, the instrument
  * bin right after it (file format §3). SAMPLE_POOL_MIN is the pool every file
@@ -129,7 +135,28 @@ enum {
     OP_A = 0x0a, OP_B, OP_C, OP_D, OP_E, OP_F, OP_G, OP_H, OP_I, OP_J, OP_K, OP_L,
     OP_M, OP_N, OP_O, OP_P, OP_Q, OP_R, OP_S, OP_T, OP_U, OP_V, OP_W, OP_X,
     OP_Y, OP_Z,
-    OP_COLON = 0xba
+    /* The symbols: the character + $80. The lane controllers (control.c)… */
+    OP_BANG = 0xa1, OP_HASH = 0xa3, OP_DOLLAR = 0xa4, OP_PERCENT = 0xa5,
+    OP_SLASH = 0xaf, /* …the envelope position… */
+    OP_COLON = 0xba, /* …and the argument extension */
+    OP_AT = 0xc0, OP_CARET = 0xde,
+    /* …and the project's own effectors, a … z (effector.c) */
+    OP_FX_A = 0xe1, OP_FX_Z = 0xfa
+};
+
+/* A lane's controllers, in the order `IMod` numbers its sources (file format
+ * §9.25): what a command can set, then the release velocity, which belongs to
+ * the note let go. */
+enum {
+    CTL_MODULATION = 0, CTL_BREATH, CTL_AFTERTOUCH, CTL_FOOT, CTL_SUSTAIN,
+    CTL_SOURCES,
+    CTL_RELEASE = CTL_SOURCES
+};
+#define CTL_UNSET 0xff      /* no command has set it: it rests where the instrument says */
+
+/* What an `IMod` item is (§9.25). */
+enum {
+    MOD_CONDITION = 0, MOD_PITCH, MOD_VIBRATO, MOD_VOLUME, MOD_PAN, MOD_CUTOFF, MOD_RESONANCE, MOD_GAIN
 };
 
 /* Surround models and monitor modes. */
@@ -767,6 +794,8 @@ static inline int inst_meta_tier(const TaudInst *i)
 }
 static inline bool inst_is_high_meta(const TaudInst *i) { return inst_meta_tier(i) == META_TIER_HIGH; }
 static inline bool inst_filter_sf_mode(const TaudInst *i) { return ((i->fadeoutHigh >> 4) & 1) != 0; }
+/* The fade-out waits for the volume envelope (byte 173 bit 5). */
+static inline bool inst_fade_waits(const TaudInst *i) { return ((i->fadeoutHigh >> 5) & 1) != 0; }
 static inline int inst_default_azimuth(const TaudInst *i)
 {
     return ((i->loopMode & 0x20) != 0 ? 256 : 0) | (i->defaultPan & 0xff);
@@ -857,6 +886,28 @@ typedef struct {
     double band[FM_MAX_OPERATORS];
 } TaudFmRig;
 
+/* One pattern cell, either wire layout (8-byte v1/2 or 16-byte v3). Kept
+ * small: a song holds hundreds of 64-row patterns. The note is stored as it
+ * arrives — the word, and a wide cell's fine nibble (byte 13's high nibble,
+ * the four bits that make its pitch 65536-TET, file format §5.1) — and read
+ * through te_cell_note. */
+typedef struct {
+    uint16_t note;
+    uint8_t instrment, volume, volumeEff, pan, panEff, effect;
+    uint16_t effectArg, azimuth;
+    int8_t elevation;
+    uint8_t effect2;
+    uint16_t effectArg2;
+    uint8_t noteFine;           /* 0..15: byte 13's nibble as a wide decode last left it */
+    /* The sixteenths the note CARRIES — the reference keeps one number, word
+     * plus fraction, and these are its fraction: the nibble under a wide
+     * decode (none under a sentinel word), and none at all once a narrow
+     * decode has written a note byte. A pattern slot is reused across files,
+     * so a narrow song can be decoded into cells a wide one left its nibbles
+     * in; reading noteFine itself would then bend the narrow song's pitch. */
+    uint8_t noteFrac;
+} TaudCell;
+
 /* Renderer gains for a voice's (at most two) sample channels. */
 typedef struct {
     bool valid;
@@ -874,13 +925,24 @@ struct TaudVoice {
     int pitchRampSamples;
     double pitchRampStep;
     double pitchRampTarget;     /* where the running glide heads (§8.8) */
-    bool pitchGlideWhole;       /* this tick's move is a slide: glide the whole tick */
+    int pitchGlide;             /* what this tick's move is: PITCH_GLIDE_* */
+    bool pitchStepped;          /* the last tick had an arpeggio or a glissando */
     bool portaUnderway;         /* the last G step left its target unreached */
+    bool portaQuick;            /* ... but had gone most of the way: a change of note (§8.8) */
     double fineSlideLag;        /* a fine slide's step not yet heard, note-word units (§8.8) */
     bool snapPlaybackRate;
     bool forward;
     int instrumentId;
     int displayInst;
+    /* The LANE's instrument, what a note without a number plays: the last
+     * number on the lane, whatever stood beside it, a metainstrument's own and
+     * never its layer's. Lane state, the foreground voice's alone. */
+    int laneInst;
+    /* The layer a layered metainstrument resolved this voice's note to, or 0
+     * (engine spec §12.4 Routing: the layer's chain, then the named one's). */
+    int layerInst;
+    /* Struck as a layer since the buses last ran: its route's LFOs restart. */
+    bool imixStruck;
     int sourceChannel;
     int activePatchIndex;
 
@@ -890,6 +952,14 @@ struct TaudVoice {
     double layerRelPan, layerRelElevation;
     double layerMixGain;
     double layerPitchMod;
+    /* An effector's (effector.c): the lane's voice as the silent key it plays
+     * (never mixed); a note struck against the key, by its number (0: none) and
+     * line, its volume as a part of the key's; what the effector's controls add
+     * to the pan and the filter. */
+    bool fxKey;
+    int fxLine, fxCut, fxRes;
+    uint32_t fxSerial;
+    double fxVol, fxPan;
     int nnaOverride;
     bool volEnvOn, panEnvOn, pitchEnvOn, filterEnvOn;
     bool metaForeground;
@@ -1003,6 +1073,7 @@ struct TaudVoice {
      * (cleared by the next trigger and by a fast fade) — what the instrument
      * tab shows as the note's own fadeout. */
     bool fadeoutOwn;
+    bool fadeWaits;             /* the instrument's fade-out waits for its volume envelope (te_fading) */
     /* activeVibratoSpeed/Depth were written by S $Apsd on an FM rack, not read
      * from the record (cleared by the next trigger) — what the FM and Easy
      * tabs show as the operator's own auto-vibrato. */
@@ -1032,12 +1103,17 @@ struct TaudVoice {
     double pitchPanBias;        /* pitch-pan separation's offset for this note (§4.3) */
 
     double noteVal, basePitch;  /* 4096-TET; a wide cell's note carries sixteenths */
+    /* The pitch the note was struck at, wherever slides have taken it since: its
+     * KEY. An instrument number that strikes nothing finds the note's patch by it
+     * (row.c rebind_patch), so a bent note keeps its sample. */
+    double struckNote;
     double amigaPeriod, linearFreq;
     double renderPitch;
     double pitchModDelta;
 
     int rowEffect, rowEffectArg;
-    int slideMode, slideArg;
+    int slideMode, slideArg;            /* E (1), F (2), coarse; 0 = none */
+    int volSlide;                       /* D, coarse: steps a tick */
     double tonePortaTarget;
     int tonePortaSpeed;
     int arpOff1, arpOff2;
@@ -1052,6 +1128,7 @@ struct TaudVoice {
     TaudSmoothRandom vibratoSmooth;
     bool vibratoRetrig;
     int vibratoFineShift;
+    bool vibratoWide;       /* S $3x's bit 6: four times as far */
     bool tremoloActive;
     int tremoloLfoPos, tremoloWave;
     TaudSmoothRandom tremoloSmooth;
@@ -1063,22 +1140,41 @@ struct TaudVoice {
     int panbrelloOffset;
     bool glissandoOn;
 
-    int retrigCounter, retrigInterval, retrigVolMod;
+    int retrigCounter, retrigInterval, retrigVolMod;   /* the counter counts DOWN */
     bool retrigActive;
+    bool retrigLoad;    /* a note on this tick: it loads the counter and does not count */
+    /* Z $DFFF on this row: its note is struck on top of the one that sounds —
+     * envelopes, key-off and fade go on (trigger.c trigger_note_seed). */
+    bool strikeKeeps;
+    /* Z $D111 stands on the lane (Z $D110 takes it back): an instrument number
+     * that strikes nothing waits for the end of the sample's loop. takeInst is
+     * the instrument that waits (0 = none), takeNote the note its patch is
+     * picked by, the row's (-1 = the one that was struck). */
+    bool takesAtLoop;
+    int takeInst;
+    double takeNote;
+    /* What each envelope gave the tick before this one, at rest for a note
+     * just struck: where S $77…$7D stop it (effects.c env_run), since the
+     * value of this tick is made as the last one ends. While stopped, the
+     * value it goes on with. */
+    double envVolWas, envPanWas, envPitchWas, envFilterWas;
+    /* The voice ended because its sample did, not by a cut, a fade or its
+     * envelope: Q strikes it again. noteSerial numbers the lane's struck
+     * notes; partOfNote is that number on the note's layers and operators
+     * (0 = none), which stay in the pool for it once out of sample. */
+    bool ranOut;
+    int noteSerial, partOfNote;
     /* Set by te_retrig_hand_off on a voice Q just ghosted; read and cleared
      * by the restart, whose chip then keys on from silence. */
     bool retrigFresh;
 
+    /* S $Dx: the row's cell, whole, played on tick noteDelayTick (-1 = none) as
+     * if the row began there. cellTick is the tick the lane's cell did begin on:
+     * that is its first tick, on which no slide moves yet. */
     int noteDelayTick;
-    double delayedNote;
-    int delayedInst, delayedVol;
-    /* The delayed note's pan column SET (-1 none), applied again once the
-     * note has sounded, after the instrument's own pan — as on a row
-     * without a delay. delayedPanVal is the narrow column's value or the
-     * wide column's azimuth; delayedPanEl the wide column's elevation. */
-    int delayedPanVal, delayedPanEl;
-    bool delayedGlide;  /* the delayed note was a G/L's (a lyric's glide, trigger.c) */
-    int delayedInterruptArg;
+    TaudCell delayedCell;
+    int cellTick;
+    int keyOffTick;     /* a key-off held back by `^` (-1 = none) */
     int noteActionTick, delayedAction;
     int cutAtTick;
     bool noteWasCut;
@@ -1100,9 +1196,29 @@ struct TaudVoice {
     bool relFollow;
     double relFollowOffset;
 
+    /* Lane controllers (control.c, engine spec §5.11). On a LANE's voice: the
+     * controllers as its commands left them (CTL_UNSET: never set), and the
+     * row's `^` — the ticks its key-off waits and its release velocity (-1
+     * for none). */
+    uint8_t laneCtl[CTL_SOURCES];
+    int keyOffDelay, rowRelVel;
+    /* On any voice: a key-off the sustain pedal holds (and whether it lifts
+     * the sustain whatever the instrument says), the velocity it was let go
+     * at (-1 none), the pitch and volume it was struck at (what an `IMod`
+     * item's range is read against) and what the controllers make of it. */
+    bool pedalHeld, pedalForce;
+    int relVel;
+    double ctlNote;
+    int ctlVol;
+    bool ctlOn;         /* the instrument has routes: the values below count */
+    double ctlPitch, ctlVibrato, ctlVibratoHz, ctlGain, ctlPan;
+    int ctlCutoff, ctlResonance;
+
     int invertSpeed, invertAccumulator, invertWritePos;
+    bool invertOnRow;           /* S $F0xx stands on this row */
 
     int funkSpeed, funkMode, funkAccumulator;
+    bool funkOnRow;             /* Z $Ffxx stands on this row */
     int funkWalk, funkPos, funkWindow;
     int funkXfade, funkXfadeLen, funkXfadeOffset;
 
@@ -1132,8 +1248,11 @@ struct TaudVoice {
 
     /* The harmonic filter's state (imix.c, engine spec §12.4 `harm`): made
      * the first time the voice passes through one, and kept with the voice
-     * object for its next note (te_voice_init leaves it, cleared). */
+     * object for its next note (te_voice_init leaves it, cleared). `harmOuter`
+     * is the second one's, where a layer's chain and the named instrument's
+     * both filter (§12.4 Routing): the named one's, after the layer's. */
     struct TaudHarmVoice *harm;
+    struct TaudHarmVoice *harmOuter;
 
     /* Pool bookkeeping (not engine state). */
     bool pooled;
@@ -1142,28 +1261,6 @@ struct TaudVoice {
 };
 
 /* ── pattern data + cue sheet (state.js) ───────────────────────────────── */
-
-/* One pattern cell, either wire layout (8-byte v1/2 or 16-byte v3). Kept
- * small: a song holds hundreds of 64-row patterns. The note is stored as it
- * arrives — the word, and a wide cell's fine nibble (byte 13's high nibble,
- * the four bits that make its pitch 65536-TET, file format §5.1) — and read
- * through te_cell_note. */
-typedef struct {
-    uint16_t note;
-    uint8_t instrment, volume, volumeEff, pan, panEff, effect;
-    uint16_t effectArg, azimuth;
-    int8_t elevation;
-    uint8_t effect2;
-    uint16_t effectArg2;
-    uint8_t noteFine;           /* 0..15: byte 13's nibble as a wide decode last left it */
-    /* The sixteenths the note CARRIES — the reference keeps one number, word
-     * plus fraction, and these are its fraction: the nibble under a wide
-     * decode (none under a sentinel word), and none at all once a narrow
-     * decode has written a note byte. A pattern slot is reused across files,
-     * so a narrow song can be decoded into cells a wide one left its nibbles
-     * in; reading noteFine itself would then bend the narrow song's pitch. */
-    uint8_t noteFrac;
-} TaudCell;
 
 /* The cell's note in 4096-TET units: the word plus the sixteenths it carries. */
 static inline double te_cell_note(const TaudCell *c)
@@ -1458,9 +1555,12 @@ typedef struct TaudHarmVoice {
 
 /* One voice's contribution to one frame, as the stem exporter routes it: the
  * lane it belongs to (a ghost's is the lane that spawned it), the instrument
- * the pattern named and the one actually sounding, and its Ixmp patch. */
+ * the pattern named and the one actually sounding, and its Ixmp patch. `value`
+ * is ahead of the pan, and `pan` the pan it was mixed at (0…255, its glide
+ * included; -1 where the song renders for speakers or a scene). */
 typedef struct TaudStemEntry {
-    int32_t frame, lane, top, sub, patch, pad;
+    int32_t frame, lane, top, sub, patch;
+    float pan;
     double value;
 } TaudStemEntry;
 
@@ -1482,9 +1582,17 @@ struct TaudImixTap;
 /* One bus on the playhead (InstrumentBus): a chunk of channel-major binary64
  * in the song's own channel layout — `sb` is filled the way the master object
  * bus is, through the same renderer gains — and the chain that runs over it.
- * In bus mode `slots` lists every instrument sharing it, ascending. */
-typedef struct {
+ * In bus mode `slots` lists every instrument sharing it, ascending.
+ *
+ * A LAYER bus (§12.4 Routing) carries the voices of layers a metainstrument
+ * with a chain of its own resolved notes to: its output goes into `outlet`,
+ * that metainstrument's bus, instead of the mix. One per (layer's bus,
+ * outlet): a layer under two metainstruments with different chains has two. */
+typedef struct TaudImixBus {
     int slot;
+    struct TaudImixBus *outlet; /* NULL: the mix */
+    int outletSlot;             /* outlet->slot, or 0 */
+    bool struck;                /* a layer note struck through it since it last ran */
     int *slots;
     int nSlots, capSlots;
     int blockId;
@@ -1694,6 +1802,23 @@ typedef struct {
 /* One instrument's release trigger (§9.22): inst 0 = none. */
 typedef struct { uint16_t inst, flags, decay; } TaudRelease;
 
+/* One item of an instrument's `IMod` entry (§9.25): a condition (a…b its
+ * range) or a route (a its curve), over a range of pitches and volumes. */
+typedef struct {
+    uint8_t kind, src;
+    bool trigger;
+    uint8_t a, b, rest;
+    int16_t amount;
+    uint16_t param, noteLo, noteHi;
+    uint8_t volLo, volHi;
+} TaudModItem;
+/* …and the entry: count 0 = none. */
+typedef struct {
+    const TaudModItem *items;
+    int count;
+    bool conditions, triggers, routes;
+} TaudInstMod;
+
 typedef struct TaudEngine {
     /* Rate-derived configuration (setSamplingRate). */
     int rate;
@@ -1791,6 +1916,7 @@ typedef struct TaudEngine {
 
     TaudVoice **bg;
     int bgCount, bgCap;
+    int noteSerial;         /* the last note any lane struck (TaudVoice.noteSerial) */
     /* The polyphony limit: how many background voices may SOUND at once
      * (te_cap_background_voices). MAX_BG_VOICES unless a host set another. */
     int bgLimit;
@@ -1839,6 +1965,12 @@ typedef struct TaudEngine {
     uint64_t harmBirths;        /* notes that have started through a harmonic filter */
     uintptr_t imixRenderer;
     TaudImixBus *imixRoutes[IMX_ROUTE_SLOTS];
+    /* The layer buses (§12.4 Routing), by layer slot: imixLayerRoutes[
+     * imixLayerFirst[L] … + imixLayerCount[L]) are L's, one per outlet. */
+    TaudImixBus **imixLayerRoutes;
+    int32_t imixLayerFirst[IMX_ROUTE_SLOTS];
+    uint16_t imixLayerCount[IMX_ROUTE_SLOTS];
+    int imixStruckPending;      /* voices with imixStruck set */
     TaudImixBus **imixList;     /* ascending by slot */
     int imixCount, imixCap;
     uint8_t imixTrig[IMX_ROUTE_SLOTS];  /* a note started on the slot since its bus last ran */
@@ -1899,9 +2031,16 @@ typedef struct TaudEngine {
     /* The release triggers (§9.22, item 404): by instrument, the release
      * instrument (0 = none), its flags and decay — te_set_releases. */
     TaudRelease release[1024];
+    /* The `IMod` entries (§9.25) by instrument, their items one owned block —
+     * te_set_mods. Read by slot every time, never pointed at by a voice. */
+    TaudInstMod instMod[1024];
+    TaudModItem *modItems;
     /* A release starts inside the voice loops (te_release_fire): the
      * polyphony cap it would run is put off to the next tick. */
     bool releaseCapHold, releaseCapDue;
+    /* The effectors (§9.26) and the lanes they play on: NULL while the project
+     * has none, and every hook is that one test (effector.c). */
+    struct TaudFx *fx;
 } TaudEngine;
 
 /* engine.c */
@@ -1946,6 +2085,7 @@ void te_set_lyrics(TaudEngine *e, const TaudLyricEntry *entries, int count);
 void te_sync_imix_routes(TaudEngine *e);
 void te_imix_free_routes(TaudEngine *e);
 void te_imix_reset_chains(TaudEngine *e);
+void te_imix_clear_struck(TaudEngine *e);
 void te_set_cue_position(TaudEngine *e, int pos);
 void te_reset_play_state(TaudEngine *e);
 void te_set_tracker_row(TaudEngine *e, int row);
@@ -1971,6 +2111,13 @@ uint32_t te_xorshift32(uint32_t *state);
 /** The adapter's xorshift32 seed (AudioAdapter.kt). */
 #define TE_XORSHIFT_SEED 0x9e3779b9u
 
+/** Where a WAV's dither has got to, from one block of it to the next. */
+typedef struct { uint32_t xs; float err[4]; } TeWavDither;
+#define TE_WAV_DITHER_START { TE_XORSHIFT_SEED, { 0, 0, 0, 0 } }
+/** The stereo WAV's quantiser (player.c), for `frames` interleaved frames: a
+ *  file put through it in blocks of any size is the same file. */
+void te_wav_quantise(TeWavDither *d, const float *pcm, size_t frames, TaudWavQuality quality, uint8_t *out);
+
 /* Voice pool + background list. */
 TaudVoice *te_voice_alloc(TaudEngine *e);
 void te_voice_init(TaudVoice *v);
@@ -1988,14 +2135,14 @@ int te_lfo_sample(TaudEngine *e, int pos, int wave, TaudSmoothRandom *smooth);
 int te_lfo_sample_wide(TaudEngine *e, int pos, int wave, TaudSmoothRandom *smooth);
 double te_atten_gain_of(int octet);
 double te_note_val_to_amiga_period(double noteVal);
-int te_amiga_period_to_note_val(double period);
+double te_amiga_period_to_note_val(double period);
 double te_note_val_to_freq_hz(double noteVal);
-int te_freq_hz_to_note_val(double freq);
+double te_freq_hz_to_note_val(double freq);
 double te_tuning_ratio_of(int baseNote, double freq);
-int te_amiga_slide_tick(TaudVoice *v, int slideArg);
-int te_amiga_slide_once(double noteVal, int slideArg);
-int te_linear_freq_slide_tick(TaudVoice *v, int slideArg);
-int te_linear_freq_slide_once(double noteVal, int slideArg);
+double te_amiga_slide_tick(TaudVoice *v, int slideArg);
+double te_amiga_slide_once(double noteVal, int slideArg);
+double te_linear_freq_slide_tick(TaudVoice *v, int slideArg);
+double te_linear_freq_slide_once(double noteVal, int slideArg);
 
 /* minifloat */
 extern const float MINIFLOAT_LUT[256];
@@ -2055,6 +2202,51 @@ void te_release_unfollow(TaudEngine *e, int vi);
 bool te_release_following(const TaudEngine *e, int vi);
 void te_trigger_release_note(TaudEngine *e, const TaudVoice *src, int vi, int instId, double noteVal, int vol,
                              double gain, bool follow);
+/* Strike layer `l` of metainstrument `slot` on lane vi by itself, as a voice
+ * of its own (a controller's trigger, control.c). */
+void te_trigger_struck_layer(TaudEngine *e, const TaudVoice *src, int vi, int slot, const TaudMetaLayer *l,
+                             double noteVal, int vol);
+/* Lane controllers and `IMod` (control.c; file format §9.25, engine spec §5.11). */
+void te_set_mods(TaudEngine *e, const uint8_t *section, size_t len, const uint8_t *names, size_t namesLen);
+void te_mods_free(TaudEngine *e);
+void te_ctl_row(TaudEngine *e, int vi, const TaudCell *row);
+bool te_ctl_hold(TaudEngine *e, TaudVoice *v, bool force);
+int te_ctl_volume(const TaudEngine *e, int vel);
+bool te_mod_sounds(const TaudEngine *e, int vi, int instId, double note, int vol, int relVel);
+void te_mod_update(TaudEngine *e, TaudVoice *v);
+void te_mod_filter(const TaudVoice *v, int *cut, int *res);
+/* Effectors and `PEfc` (effector.c; file format §9.26, engine spec §5.12). */
+typedef struct TaudFx TaudFx;
+typedef struct {
+    int line;
+    uint32_t serial;
+    double offset, frac, pan;           /* against the key's pitch; of its volume; −128…127 */
+    double seedPan, seedElevation;
+    bool bare, echo;
+} TaudFxNote;
+void te_set_effectors(TaudEngine *e, const uint8_t *section, size_t len);
+void te_effectors_free(TaudEngine *e);
+void te_fx_tick(TaudEngine *e);
+void te_fx_frame(TaudEngine *e, double spt);
+void te_fx_run(TaudEngine *e, double part);
+void te_fx_cell(TaudEngine *e, int vi, const TaudCell *row, bool again);
+bool te_fx_strike(TaudEngine *e, int vi, double note, int inst, int vol);
+void te_fx_commands(TaudEngine *e, int vi);
+void te_fx_restruck(TaudEngine *e, int vi);
+void te_fx_let_go(TaudEngine *e, int vi, int line);
+void te_fx_silence(TaudEngine *e, int lo, int hi);
+void te_fx_reset(TaudEngine *e, bool keep);
+bool te_fx_waiting(const TaudEngine *e);
+double te_fx_pitch(const TaudEngine *e, int vi);
+double te_fx_gain(const TaudEngine *e, int vi);
+bool te_fx_voice(const TaudEngine *e, TaudVoice *v);
+int te_fx_log(TaudEngine *e, double *out, int max);
+bool te_fx_used(const TaudEngine *e, int k);
+void te_jam_effector(TaudEngine *e, int vi, double note, int inst, int vol, int letter, int arg);
+void te_trigger_fx_key(TaudEngine *e, int vi, double note, int instId, int vol, double *seedPan, double *seedElevation);
+void te_trigger_fx_note(TaudEngine *e, int vi, int instId, double noteVal, const TaudFxNote *t);
+void te_fx_displace(TaudEngine *e, int vi, int line);
+void te_fx_voice_moved(TaudEngine *e, TaudVoice *v, double vol, double pan);
 void te_apply_pitch_ext(TaudEngine *e, TaudInst *inst);
 /* Sample loop lists (loops.c; file format §9.23, engine spec §8.2). */
 void te_set_loops(TaudEngine *e, const uint8_t *section, size_t len);
@@ -2160,10 +2352,25 @@ double te_advance_elev_ramp(const TaudEngine *e, TaudVoice *v, double target);
 /* envelope.c */
 void te_apply_key_lift(TaudVoice *v, const TaudInst *inst);
 void te_force_key_lift(TaudVoice *v);
+/* Where an envelope stands, in seconds from its first node, and a playhead put
+ * at such a time (Z $DFxx): straight through, whatever loops it has. */
+double te_env_elapsed(const TaudEnvPoint *env, int idx, double timeSec);
+void te_env_seat(const TaudEnvPoint *env, double sec, int *idx, double *timeSec);
+/* A voice's envelopes — volume, pan, pitch, filter — each at its time, their
+ * values with them. */
+void te_env_seek(TaudVoice *v, const double sec[4]);
+/* …and each at a node (`/`): volume, pan, pitch, filter; ENV_LEAVE leaves one
+ * where it stands. */
+#define ENV_LEAVE 0xff
+void te_env_place(const TaudEngine *e, TaudVoice *v, const int node[4]);
 bool te_plays_through_key_off(const TaudEngine *e, const TaudVoice *v);
 bool te_key_off(TaudEngine *e, TaudVoice *v, bool force);
+bool te_key_off_now(TaudEngine *e, TaudVoice *v, bool force);
 void te_advance_envelope(TaudEngine *e, TaudVoice *v, double tickSec);
+bool te_fading(const TaudVoice *v);
 double te_seed_pf_role(const TaudEnvPoint *env, int loopWord, int susWord, int *idxOut, double *timeOut);
+/* A pitch envelope at rest: node $80, as an envelope's value (node / 255). */
+#define PITCH_ENV_REST (128.0 / 255.0)
 void te_advance_pitch_envelope(TaudVoice *v, double tickSec);
 void te_advance_filter_envelope(TaudVoice *v, double tickSec);
 int te_advance_auto_vibrato(TaudEngine *e, TaudVoice *v);
@@ -2313,6 +2520,9 @@ const double *te_spatial_voice_gains(TaudEngine *e, TaudVoice *v);
 void te_spatial_bus_add_source(TaudSpatialBus *bus, int n, double value, const double *gains, int off, double ramp);
 void te_spatial_bus_stereo_at(TaudSpatialBus *bus, int n, double out[2]);
 bool te_is_sounding_child(const TaudEngine *e, const TaudVoice *bg, int vi);
+const TaudVoice *te_display_voice(const TaudEngine *e, int vi, const TaudVoice *v);
+bool te_is_note_part(const TaudEngine *e, const TaudVoice *bg, int vi);
+bool te_is_parked(const TaudEngine *e, const TaudVoice *bg);
 
 /* binaural.c */
 TaudBinaural *te_binaural_new(bool sphere, int rate);
@@ -2336,6 +2546,9 @@ int te_narrow_vol_axis(const TaudEngine *e, int v);
 void te_apply_duplicate_check(TaudEngine *e, int channel, int instId, double note);
 void te_maybe_spawn_background_for_nna(TaudEngine *e, TaudVoice *v, int channel, int incomingInst);
 void te_retrig_hand_off(TaudEngine *e, TaudVoice *voice, int vi);
+void te_wake_voice(TaudEngine *e, TaudVoice *v);
+void te_restart_voice(TaudEngine *e, TaudVoice *v);
+bool te_take_waiting(TaudEngine *e, TaudVoice *v, double over);
 void te_apply_past_note_action(TaudEngine *e, int channel, int action);
 void te_apply_vol_column(TaudEngine *e, TaudVoice *v, int value, int sel);
 void te_apply_pan_column(TaudEngine *e, TaudVoice *v, int value, int sel);
@@ -2354,6 +2567,7 @@ int te_apply_retrig_vol_mod(int vol, int x, int step, int max);
 
 /* row.c */
 void te_apply_tracker_row(TaudEngine *e);
+void te_begin_delayed_cell(TaudEngine *e, int vi);
 void te_advance_row(TaudEngine *e);
 void te_advance_row_position(TaudEngine *e);
 void te_reconstruct_ditto_state(TaudEngine *e, int startRow);
@@ -2376,8 +2590,7 @@ void te_reset_pattern_loop_state(TaudEngine *e);
 /* tick.c */
 void te_apply_tracker_tick(TaudEngine *e);
 void te_apply_tick_events(TaudEngine *e);
-void te_sync_child_position(TaudEngine *e, TaudVoice *bg, const TaudVoice *parent);
-void te_sync_lane_children_position(TaudEngine *e, int vi);
+void te_apply_tick_effects(TaudEngine *e);
 void te_psg_quarter_pass(TaudEngine *e);
 bool te_psg_live(const TaudEngine *e);
 void te_advance_sample_mod_extended(TaudEngine *e, TaudVoice *v, double spt);
@@ -2434,6 +2647,8 @@ typedef struct {
     /* The `IRel` payload (§9.22) and the `INam` table its guards are read
      * against, inside projData; a length 0 = none. */
     size_t releaseOff, releaseLen, inamOff, inamLen;
+    size_t modsOff, modsLen;
+    size_t effectorsOff, effectorsLen;
     /* The `ILup` payload (§9.23), inside projData; loopsLen 0 = none. */
     size_t loopsOff, loopsLen;
     TaudLyricEntry *lyrics;     /* the ILyr section's valid entries, owned */

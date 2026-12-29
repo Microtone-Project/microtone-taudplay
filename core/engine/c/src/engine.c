@@ -42,7 +42,7 @@ void te_voice_init(TaudVoice *v)
 {
     bool pooled = v->pooled;
     TaudVoice *nextFree = v->nextFree;
-    struct TaudHarmVoice *harm = v->harm;
+    struct TaudHarmVoice *harm = v->harm, *harmOuter = v->harmOuter;
     memset(v, 0, sizeof *v);
     v->pooled = pooled;
     v->nextFree = nextFree;
@@ -50,6 +50,8 @@ void te_voice_init(TaudVoice *v)
      * its next note and cleared before that note is filtered. */
     v->harm = harm;
     if (harm != NULL) harm->epoch = 0;
+    v->harmOuter = harmOuter;
+    if (harmOuter != NULL) harmOuter->epoch = 0;
 
     v->playbackRate = 1.0;
     v->currentPlaybackRate = 1.0;
@@ -74,7 +76,7 @@ void te_voice_init(TaudVoice *v)
     v->envVolume = 1.0;
     v->envVolMix = 1.0;
     v->envPan = 0.5;
-    v->envPitchValue = 0.5;
+    v->envPitchValue = PITCH_ENV_REST;
     v->envFilterValue = 0.5;
     v->fadeoutVolume = 1.0;
     v->fadeoutMix = 1.0;
@@ -91,6 +93,9 @@ void te_voice_init(TaudVoice *v)
     v->activeDefaultCutoff = 0xff;
     v->activeDefaultResonance = 0xff;
     v->activeAttenGain = 1.0;
+    memset(v->laneCtl, CTL_UNSET, sizeof v->laneCtl);
+    v->keyOffDelay = v->rowRelVel = v->relVel = -1;
+    v->ctlGain = 1.0;
     v->nesDpcmCounter = 63;
     v->currentCutoff = 0xff;
     v->currentResonance = 0xff;
@@ -109,9 +114,7 @@ void te_voice_init(TaudVoice *v)
     v->tremoloRetrig = true;
     v->panbrelloRetrig = true;
     v->noteDelayTick = -1;
-    v->delayedVol = -1;
-    v->delayedPanVal = -1;
-    v->delayedGlide = false;
+    v->keyOffTick = -1;
     v->noteActionTick = -1;
     v->delayedAction = -1;
     v->cutAtTick = -1;
@@ -795,8 +798,15 @@ void te_reset_play_state(TaudEngine *e)
     /* A play starts AT its levels: nothing glides in from the last one. */
     for (i = 0; i < TOTAL_VOICES; i++) {
         e->voices[i].active = false;
+        e->voices[i].ranOut = false;
         e->voices[i].faderCur = NAN;
         e->voices[i].relArmed = false;
+        /* Q's countdown and the tremor's place, which no note resets. */
+        e->voices[i].retrigCounter = 0;
+        e->voices[i].retrigLoad = false;
+        e->voices[i].cellTick = 0;
+        e->voices[i].tremorPhaseOn = true;
+        e->voices[i].tremorTickInPhase = 0;
     }
     e->releaseCapDue = false;
     e->gvolGlide.cur = NAN;
@@ -863,6 +873,7 @@ void te_play(TaudEngine *e)
         int i;
         for (i = 0; i < TOTAL_VOICES; i++) e->voices[i].active = false;
         for (i = 0; i < e->bgCount; i++) e->bg[i]->active = false;
+        te_fx_silence(e, 0, TOTAL_VOICES - 1);
         e->jamActive = false;
     }
     e->isPlaying = true;
@@ -876,6 +887,7 @@ void te_silence_song_voices(TaudEngine *e, bool ramp)
 {
     int i;
     te_release_disarm_range(e, 0, JAM_VOICE_BASE - 1);
+    te_fx_silence(e, 0, JAM_VOICE_BASE - 1);
     for (i = 0; i < JAM_VOICE_BASE; i++) {
         TaudVoice *v = &e->voices[i];
         if (!v->active) continue;
@@ -1066,11 +1078,11 @@ void te_engine_free(TaudEngine *e)
     free(e->sharedBlank[1]);
     for (i = 0; i < CUE_BLOCKS; i++) free(e->cueBlocks[i]);
     free(e->bg);
-    for (i = 0; i < TOTAL_VOICES; i++) te_harm_free(e->voices[i].harm);
+    for (i = 0; i < TOTAL_VOICES; i++) { te_harm_free(e->voices[i].harm); te_harm_free(e->voices[i].harmOuter); }
     c = e->chunks;
     while (c != NULL) {
         TaudVoiceChunk *n = c->next;
-        for (i = 0; i < c->count; i++) te_harm_free(c->voices[i].harm);
+        for (i = 0; i < c->count; i++) { te_harm_free(c->voices[i].harm); te_harm_free(c->voices[i].harmOuter); }
         free(c);
         c = n;
     }
@@ -1091,6 +1103,8 @@ void te_engine_free(TaudEngine *e)
     free(e->ownImix);
     te_pitch_ext_free(e);
     te_loops_free(e);
+    te_mods_free(e);
+    te_effectors_free(e);
     te_lyrics_free(e->ownLyrics, e->ownLyricCount);
     free(e);
 }

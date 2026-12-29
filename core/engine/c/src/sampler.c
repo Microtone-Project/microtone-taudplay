@@ -233,7 +233,7 @@ static double ghost_channel(TaudEngine *e, TaudVoice *v, TaudInst *inst, int int
 static inline bool loop_xfade_live(const TaudVoice *v, const TaudInst *inst)
 {
     const TaudLoop *L;
-    if (v->loopList == NULL || v->loopIdx >= v->loopList->n || v->loopLeft == 0) return false;
+    if (v->loopList == NULL || v->loopIdx >= v->loopList->n || v->loopLeft == 0 || v->takeInst != 0) return false;
     L = &v->loopList->loops[v->loopIdx];
     return L->xfade > 0 && v->forward && (v->activeLoopMode & 3) == 1 &&
         v->funkPos < 0 && v->funkWindow < 0 && !te_is_ext_funk_op(inst->modOpExt);
@@ -264,7 +264,20 @@ static void begin_ramp_out(TaudVoice *v, int samples)
 }
 
 void te_start_ramp_out(TaudEngine *e, TaudVoice *v) { begin_ramp_out(v, e->rampOutSamples); }
-void te_start_cut_ramp(TaudEngine *e, TaudVoice *v) { begin_ramp_out(v, e->attackRampSamples); }
+void te_start_cut_ramp(TaudEngine *e, TaudVoice *v)
+{
+    v->ranOut = false;      /* cut: no Q brings it back */
+    begin_ramp_out(v, e->attackRampSamples);
+}
+
+/* The playhead reached the sample's end: the voice ends, and a Q may strike
+ * it again (tick.c retrigger_note). */
+static void run_out(TaudEngine *e, TaudVoice *v)
+{
+    if (v->rampOutSamples > 0) return;
+    v->ranOut = true;
+    te_start_ramp_out(e, v);
+}
 
 /* A loop list's voice at its current loop's end (§8.2 "Loop lists"): true
  * when the loop's repeats have run out and the playhead goes on past it
@@ -283,6 +296,38 @@ static inline void loop_release_check(TaudVoice *v)
     if (v->loopList != NULL && v->keyOff && !v->loopReleased) te_loops_release(v);
 }
 
+/* A ping-pong loop [start, end) turns the playhead round where it ran out,
+ * and the way it went too far is gone back on the other side: a clamp at the
+ * end would lose it at every turn, and play a short loop flat. */
+static inline void pong_at_end(TaudVoice *v, double start, double end)
+{
+    double len = dmax(end - start, 1.0), over = v->samplePos - end;
+    if (over >= 2.0 * len) over = fmod(over, 2.0 * len);
+    if (over < len) { v->samplePos = end - over; v->forward = false; }
+    else v->samplePos = start + (over - len);
+}
+
+static inline void pong_at_start(TaudVoice *v, double start, double end)
+{
+    double len = dmax(end - start, 1.0), under = start - v->samplePos;
+    if (under >= 2.0 * len) under = fmod(under, 2.0 * len);
+    if (under < len) { v->samplePos = start + under; v->forward = true; }
+    else v->samplePos = end - (under - len);
+}
+
+/* The end of a pass, `over` frames gone by, at `end`: true when an instrument
+ * number has waited for it (Z $D111) and its sample plays on from there — or,
+ * having no loop, stops the voice as out of sample. */
+static bool pass_taken(TaudEngine *e, TaudVoice *v, double over, double end)
+{
+    if (v->takeInst == 0) return false;
+    if (te_take_waiting(e, v, over)) return true;
+    v->samplePos = dmax(end - 1.0, 0.0);
+    v->ranOut = true;
+    begin_ramp_out(v, e->attackRampSamples);    /* a stop, not a sample's own end */
+    return true;
+}
+
 /* advance_sample_pos where there is no funk window and no extended funk: the
  * loop is the sample's own, and this is the arithmetic below with the
  * windows' bookkeeping left out — the path nearly every fetch takes (an FM
@@ -298,16 +343,20 @@ static inline void advance_plain(TaudEngine *e, TaudVoice *v, int sampleLen, dou
         v->samplePos += step;
         mode = ((v->activeLoopMode & 0x04) != 0 && v->keyOff) ? 0 : v->activeLoopMode & 3;
         if (mode == 1) {
-            if (v->samplePos >= end && !loop_goes_on(v)) v->samplePos -= dmax(end - start, 1.0);
+            if (v->samplePos >= end && !pass_taken(e, v, v->samplePos - end, end) && !loop_goes_on(v)) {
+                v->samplePos -= dmax(end - start, 1.0);
+            }
         } else if (mode == 2) {
-            if (v->samplePos >= end && !loop_goes_on(v)) { v->samplePos = end; v->forward = false; }
-        } else if (v->samplePos >= sampleLen) {
+            if (v->samplePos >= end && !pass_taken(e, v, v->samplePos - end, end) && !loop_goes_on(v)) {
+                pong_at_end(v, start, end);
+            }
+        } else if (v->samplePos >= sampleLen && !pass_taken(e, v, v->samplePos - sampleLen, sampleLen)) {
             v->samplePos = dmax(sampleLen - 1, 0.0);
-            te_start_ramp_out(e, v);
+            run_out(e, v);
         }
     } else {
         v->samplePos -= step;
-        if (v->samplePos < start) { v->samplePos = start; v->forward = true; }
+        if (v->samplePos < start) pong_at_start(v, start, end);
     }
 }
 
@@ -346,13 +395,13 @@ static void advance_sample_pos(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
         switch (effectiveLoopMode) {
         case 0:
         case 3:
-            if (v->samplePos >= sampleLen) {
+            if (v->samplePos >= sampleLen && !pass_taken(e, v, v->samplePos - sampleLen, sampleLen)) {
                 v->samplePos = dmax(sampleLen - 1, 0.0);
-                te_start_ramp_out(e, v);
+                run_out(e, v);
             }
             break;
         case 1:
-            if (v->samplePos >= loopEnd && !loop_goes_on(v)) {
+            if (v->samplePos >= loopEnd && !pass_taken(e, v, v->samplePos - loopEnd, loopEnd) && !loop_goes_on(v)) {
                 double overshoot = v->samplePos - loopEnd;
                 if (extWindowed) {
                     double prevWindow = extLoopStart;
@@ -370,7 +419,9 @@ static void advance_sample_pos(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
             }
             break;
         case 2:
-            if (v->samplePos >= loopEnd && !loop_goes_on(v)) { v->samplePos = loopEnd; v->forward = false; }
+            if (v->samplePos >= loopEnd && !pass_taken(e, v, v->samplePos - loopEnd, loopEnd) && !loop_goes_on(v)) {
+                pong_at_end(v, loopStart, loopEnd);
+            }
             break;
         }
     } else {
@@ -380,16 +431,17 @@ static void advance_sample_pos(TaudEngine *e, TaudVoice *v, TaudInst *inst, int 
                 double prevWindow = extLoopStart;
                 if (inst->modFunkPos >= 0) v->modFunkWindow = inst->modFunkPos;
                 arm_mod_funk_xfade(v, (int)(prevWindow - v->modFunkWindow), loopEnd - loopStart);
-                v->samplePos = v->modFunkWindow;
+                v->samplePos = v->modFunkWindow + (loopStart - v->samplePos);
+                v->forward = true;
             } else if (zWindowed) {
                 double prevWindow = zLoopStart;
                 if (v->funkPos >= 0) v->funkWindow = v->funkPos;
                 arm_funk_xfade(v, (int)(prevWindow - v->funkWindow), loopEnd - loopStart);
-                v->samplePos = v->funkWindow;
+                v->samplePos = v->funkWindow + (loopStart - v->samplePos);
+                v->forward = true;
             } else {
-                v->samplePos = loopStart;
+                pong_at_start(v, loopStart, loopEnd);
             }
-            v->forward = true;
         }
     }
 }
@@ -584,17 +636,25 @@ void te_start_fast_fade(TaudEngine *e, TaudVoice *v)
     v->fadeoutOwn = false;
 }
 
-static int pitch_glide_samples(const TaudEngine *e, double cur, double target, double spt)
+/* How many samples a move from one rate to another takes (§8.8). The slope of
+ * the output follows the rate, so any glide at all leaves it without a corner;
+ * what a shorter one costs is the click, and the attack ramp's length keeps
+ * that some 55 dB down at the worst (a full-scale bass note leaping an octave
+ * where it is steepest; no glide at all is 20 dB louder). */
+static int pitch_glide_samples(const TaudEngine *e, double cur, double target, double spt, int kind)
 {
     int tick = spt >= 1 ? (int)js_round(spt) : 1;
-    double up, down, interval;
+    double up, down, interval, len;
     int n, fl;
+    if (kind == PITCH_GLIDE_SLIDE) return tick;     /* motion, whatever its size */
     if (!(cur > 0.0) || !(target > 0.0)) return 1;
     up = target / cur;
     down = cur / target;
     interval = (up > down ? up : down) - 1.0;
     if (interval <= PITCH_GLIDE_FULL_RATIO) return tick;
-    n = (int)js_round((tick * PITCH_GLIDE_FULL_RATIO) / interval);
+    len = (tick * PITCH_GLIDE_FULL_RATIO) / interval;
+    if (kind == PITCH_GLIDE_NOTE) len = (len * PITCH_GLIDE_FULL_RATIO) / interval;
+    n = (int)js_round(len);
     fl = e->attackRampSamples < tick ? e->attackRampSamples : tick;
     return n < fl ? fl : n;
 }
@@ -618,10 +678,7 @@ void te_advance_pitch_ramp(TaudEngine *e, TaudVoice *v, double spt)
         v->pitchRampSamples--;
         if (v->pitchRampSamples == 0) v->currentPlaybackRate = target;
     } else if (v->currentPlaybackRate != target) {
-        /* A slide is motion, not an event: its step is spread over the tick
-         * whatever its size (pitchGlideWhole, set by the tick pass). */
-        int n = v->pitchGlideWhole ? (spt >= 1 ? (int)js_round(spt) : 1)
-                                   : pitch_glide_samples(e, v->currentPlaybackRate, target, spt);
+        int n = pitch_glide_samples(e, v->currentPlaybackRate, target, spt, v->pitchGlide);
         v->pitchRampTarget = target;
         if (n <= 1) {
             v->currentPlaybackRate = target;
@@ -668,6 +725,7 @@ double te_advance_pan_ramp(TaudEngine *e, TaudVoice *v, double target, bool wrap
 void te_advance_volume_ramp(TaudEngine *e, TaudVoice *v, double div)
 {
     double target = (v->rowVolume / div) * (v->channelVolume / div);
+    if (v->ctlOn) target *= v->ctlGain;
     if (v->snapMixVolume) {
         v->currentMixVolume = target;
         v->volRampSamples = 0;

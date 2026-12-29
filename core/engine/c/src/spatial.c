@@ -363,8 +363,12 @@ void te_spatial_bus_stereo_at(TaudSpatialBus *bus, int n, double out[2])
 
 static double mirror_pan_byte(double az) { return js_round(te_fold_azimuth_to_pan(az)); }
 
+/* Whatever sets or slides either pan ends what a panbrello left behind: Impulse
+ * Tracker's Y moves the pan that plays, and its pan commands write that one and
+ * the set one together (IT_M_EFF.INC CommandY, InitCommandX2). */
 void te_apply_pan_set(TaudEngine *e, TaudVoice *v, double pan)
 {
+    v->panbrelloOffset = 0;
     v->channelPanSet = true;
     if (e->ts_surroundModel == SURROUND_STEREO) {
         v->channelPan = js_toint32(pan) & 0xff;
@@ -377,6 +381,7 @@ void te_apply_pan_set(TaudEngine *e, TaudVoice *v, double pan)
 
 void te_apply_pan_slide(TaudEngine *e, TaudVoice *v, double delta)
 {
+    v->panbrelloOffset = 0;
     v->channelPanSet = true;
     if (e->ts_surroundModel == SURROUND_STEREO) {
         v->channelPan = delta < 0 ? (int)dmax(v->channelPan + delta, 0)
@@ -401,11 +406,13 @@ double te_bound_note_pan(const TaudEngine *e, double off)
 
 void te_apply_note_pan_set(TaudEngine *e, TaudVoice *v, double pan)
 {
+    v->panbrelloOffset = 0;
     v->notePan = te_bound_note_pan(e, pan - AZ_FRONT);
 }
 
 void te_apply_note_pan_slide(TaudEngine *e, TaudVoice *v, double delta)
 {
+    v->panbrelloOffset = 0;
     v->notePan = te_bound_note_pan(e, v->notePan + delta);
 }
 
@@ -422,22 +429,22 @@ static double env_pan_raw(const TaudVoice *v)
 
 double te_voice_azimuth(const TaudVoice *v)
 {
-    if (v->hasPanEnv && v->panEnvOn) {
+    if (v->hasPanEnv) {
         return te_wrap_azimuth(v->panAzimuth + v->notePan + env_pan_raw(v) - 128 + v->randomPanBias +
-                               v->pitchPanBias + v->panbrelloOffset);
+                               v->pitchPanBias + v->panbrelloOffset + v->ctlPan);
     }
     return te_wrap_azimuth(v->panAzimuth + v->notePan + v->randomPanBias + v->pitchPanBias +
-                           v->panbrelloOffset);
+                           v->panbrelloOffset + v->ctlPan);
 }
 
 double te_voice_pan_byte(const TaudVoice *v)
 {
     double pan;
-    if (v->hasPanEnv && v->panEnvOn) {
+    if (v->hasPanEnv) {
         pan = v->channelPan + v->notePan + env_pan_raw(v) - 128 + v->randomPanBias + v->pitchPanBias +
-              v->panbrelloOffset;
+              v->panbrelloOffset + v->ctlPan;
     } else {
-        pan = v->channelPan + v->notePan + v->randomPanBias + v->pitchPanBias + v->panbrelloOffset;
+        pan = v->channelPan + v->notePan + v->randomPanBias + v->pitchPanBias + v->panbrelloOffset + v->ctlPan;
     }
     return pan < 0 ? 0 : pan > 255 ? 255 : pan;
 }
@@ -450,10 +457,45 @@ bool te_is_sounding_child(const TaudEngine *e, const TaudVoice *bg, int vi)
     return !bg->fmOperator || bg->fmParent == &e->voices[vi];
 }
 
+/* Part of the note lane vi struck last: a layer or an operator, sounding,
+ * out of sample, or left behind by a first layer that ran out (tick.c). */
+bool te_is_note_part(const TaudEngine *e, const TaudVoice *bg, int vi)
+{
+    return bg->partOfNote != 0 && bg->sourceChannel == vi && bg->partOfNote == e->voices[vi].noteSerial;
+}
+
+/* …and out of sample: it stays in the pool, silent, until the lane's next
+ * note, for a Q to strike again. It counts towards no limit. */
+bool te_is_parked(const TaudEngine *e, const TaudVoice *bg)
+{
+    return !bg->active && bg->ranOut && bg->sourceChannel >= 0 && bg->sourceChannel < TOTAL_VOICES &&
+           te_is_note_part(e, bg, bg->sourceChannel);
+}
+
 static double display_weight(const TaudVoice *v)
 {
-    double env = v->hasVolEnv && v->volEnvOn ? v->envVolMix : 1.0;
+    if (v->fxKey) return 0.0;       /* an effector's key: its notes sound for it */
+    double env = v->hasVolEnv ? v->envVolMix : 1.0;
     return env * v->fadeoutMix * v->currentMixVolume * v->layerMixGain * ((255 - v->fader) / 255.0);
+}
+
+/* The voice that speaks for lane vi's loudness: its own, or, where that is an
+ * effector's silent key, the loudest of the notes it plays — NULL when none of
+ * them sounds (spatial.js displayVoice). */
+const TaudVoice *te_display_voice(const TaudEngine *e, int vi, const TaudVoice *v)
+{
+    const TaudVoice *loudest = NULL;
+    double most = 0.0;
+    int i;
+    if (!v->fxKey) return v;
+    for (i = 0; i < e->bgCount; i++) {
+        const TaudVoice *bg = e->bg[i];
+        double w;
+        if (!bg->active || !te_is_sounding_child(e, bg, vi)) continue;
+        w = display_weight(bg);
+        if (w > most) { most = w; loudest = bg; }
+    }
+    return loudest;
 }
 
 /* The stereo pan the meters show for lane `vi`: the mix-weighted mean of the
@@ -465,7 +507,7 @@ double te_display_pan_byte(TaudEngine *e, int vi, const TaudVoice *v)
     w = display_weight(v);
     sum += te_voice_pan_byte(v) * w;
     wsum += w;
-    if (v->metaForeground) {
+    if (v->metaForeground || v->fxKey) {
         for (i = 0; i < e->bgCount; i++) {
             const TaudVoice *bg = e->bg[i];
             if (bg->active && te_is_sounding_child(e, bg, vi)) {
@@ -489,7 +531,7 @@ void te_display_angles(TaudEngine *e, int vi, const TaudVoice *v, double out[2])
     te_direction_from_angles(te_voice_azimuth(v), te_voice_elevation(v), d);
     x += d[0] * w; y += d[1] * w; z += d[2] * w;
     wsum += w;
-    if (v->metaForeground) {
+    if (v->metaForeground || v->fxKey) {
         for (i = 0; i < e->bgCount; i++) {
             const TaudVoice *bg = e->bg[i];
             if (!bg->active || !te_is_sounding_child(e, bg, vi)) continue;

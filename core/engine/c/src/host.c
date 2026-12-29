@@ -159,6 +159,7 @@ void te_jam_stop(TaudEngine *e)
 {
     int i;
     te_release_disarm_range(e, 0, TOTAL_VOICES - 1);
+    te_fx_silence(e, 0, TOTAL_VOICES - 1);
     for (i = 0; i < TOTAL_VOICES; i++) e->voices[i].active = false;
     for (i = 0; i < e->bgCount; i++) e->bg[i]->active = false;
     e->jamActive = false;
@@ -171,6 +172,7 @@ static void jam_stop(TaudEngine *e, int lo, int hi, int nBg)
 {
     int v, i;
     te_release_disarm_range(e, lo, hi);
+    te_fx_silence(e, lo, hi);
     for (v = lo; v <= hi; v++) te_start_cut_ramp(e, &e->voices[v]);
     for (i = 0; i < nBg; i++) {
         TaudVoice *bg = e->bg[i];
@@ -208,6 +210,8 @@ static bool formant_ends_on_key_off(const TaudFormantState *st)
 void te_jam_release(TaudEngine *e, int vi)
 {
     TaudVoice *voice = &e->voices[iclamp(vi, 0, TOTAL_VOICES - 1)];
+    /* An effector's key: its notes end as their gates end them, its echoes ring on. */
+    if (voice->fxKey) { te_jam_key_off(e, vi); return; }
     if (voice->active && !voice->keyOff && voice->formant != NULL && formant_ends_on_key_off(voice->formant)) {
         te_jam_key_off(e, vi);
     } else {
@@ -273,6 +277,7 @@ static void reset_to_song_start(TaudEngine *e, int bpm, int tickRate, int global
     e->cuePos = 0;
     e->rowIndex = 0;
     te_reset_play_state(e);
+    te_fx_reset(e, false);
     e->toneMode = e->initialGlobalFlags & 3;
     e->interpolationMode = (e->initialGlobalFlags >> 2) & 7;
     e->ledFilterOn = false;
@@ -293,6 +298,7 @@ void te_reset_params(TaudEngine *e)
     e->position = 0;
     e->isPlaying = false;
     e->jamActive = false;
+    te_fx_reset(e, false);
     e->bpm = 125;
     e->tickRate = 6;
     e->globalVolume = 0x80;
@@ -373,6 +379,7 @@ void te_reset_params(TaudEngine *e)
         it->funkMode = 0;
         it->funkAccumulator = 0;
         it->funkWalk = -1;
+        it->takesAtLoop = false; it->takeInst = 0;
         it->funkPos = -1;
         it->funkWindow = -1;
         it->funkXfade = 0;
@@ -398,27 +405,29 @@ void te_reset_params(TaudEngine *e)
         it->lyricPos = 0;
         it->instrumentId = 0;
         it->displayInst = 0;
+        it->laneInst = 0;
+        it->layerInst = 0;
         it->activePatchIndex = -1;
         it->samplePos = 0.0;
         it->playbackRate = 1.0;
         it->currentPlaybackRate = 1.0;
         it->pitchRampSamples = 0; it->pitchRampStep = 0.0; it->snapPlaybackRate = true;
-        it->pitchGlideWhole = false;
+        it->pitchGlide = PITCH_GLIDE_MOVE; it->pitchStepped = false;
         it->forward = true;
         it->keyOff = false;
         it->envIndex = 0; it->envTimeSec = 0.0; it->envVolume = 1.0;
         it->envPanIndex = 0; it->envPanTimeSec = 0.0; it->envPan = 0.5;
         it->hasVolEnv = false;
         it->hasPanEnv = false;
-        it->envPitchIndex = 0; it->envPitchTimeSec = 0.0; it->envPitchValue = 0.5;
+        it->envPitchIndex = 0; it->envPitchTimeSec = 0.0; it->envPitchValue = PITCH_ENV_REST;
         it->envFilterIndex = 0; it->envFilterTimeSec = 0.0; it->envFilterValue = 0.5;
         it->hasPitchEnv = false; it->hasFilterEnv = false;
         it->fadeoutVolume = 1.0; it->fadeoutMix = 1.0; it->fadeoutMixStep = 0.0;
         it->rampOutSamples = 0; it->rampOutGain = 0.0; it->rampOutStep = 0.0;
         it->attackRampSamples = 0;
-        it->noteVal = 0x0000; it->basePitch = 0x4000;
+        it->noteVal = 0x0000; it->struckNote = 0x0000; it->basePitch = 0x4000;
         it->amigaPeriod = -1.0; it->linearFreq = -1.0;
-        it->tonePortaTarget = -1; it->tonePortaSpeed = 0; it->portaUnderway = false;
+        it->tonePortaTarget = -1; it->tonePortaSpeed = 0; it->portaUnderway = false; it->portaQuick = false;
         it->fineSlideLag = 0.0;
         it->filterY1 = 0.0; it->filterY2 = 0.0; it->filterX1 = 0.0; it->filterX2 = 0.0;
         it->filterCutoffCached = -1; it->filterResonanceCached = -1;
@@ -430,6 +439,12 @@ void te_reset_params(TaudEngine *e)
         it->right.bitcrusherHeld = 0.0;
         it->right.nesDpcmCounter = 63;
         it->activeChanCount = 1; it->activeChanMode = 0; it->activeChanPtr2 = 0;
+        memset(it->laneCtl, CTL_UNSET, sizeof it->laneCtl);
+        it->keyOffDelay = it->rowRelVel = it->relVel = -1;
+        it->pedalHeld = false;
+        it->ctlOn = false; it->ctlGain = 1.0; it->ctlPan = 0.0;
+        it->ctlPitch = it->ctlVibrato = it->ctlVibratoHz = 0.0;
+        it->ctlCutoff = it->ctlResonance = 0;
     }
     e->bgCount = 0;
     reset_instrument_runtime(e, true);
@@ -440,13 +455,15 @@ void te_reset_params(TaudEngine *e)
 /* How many rows the song's own path is followed for before giving up on it. */
 #define CHASE_ROW_BUDGET (1 << 16)
 
-/* One row: its event, then its tick passes and the events scheduled for each
- * later tick — the mixer's clock, unmixed. */
+/* One row: its event, then each tick's effects, the clocks that run as it
+ * ends and the events scheduled for the next — the mixer's clock, unmixed. */
 static void chase_row(TaudEngine *e)
 {
     te_apply_tracker_row(e);
     do {
         int q;
+        te_apply_tick_effects(e);
+        if (e->fx != NULL) te_fx_run(e, 1.0);     /* what falls between this tick and the next */
         te_apply_tracker_tick(e);
         /* The tick's other three PSG quarters, which the mixer would have run. */
         for (q = 1; q <= 3; q++) te_psg_quarter_pass(e);
@@ -472,20 +489,37 @@ static int last_used_cue(const TaudEngine *e)
     return -1;
 }
 
+/* The ways the path has ENTERED a cue: a hash table of their keys (0: a free
+ * place), twice as large as the budget, which allows one a row. */
+#define CHASE_ENTRIES (CHASE_ROW_BUDGET * 2)
+
+/* Note the cue, row and speed the playhead stands at; false when the path has
+ * been there before. Those three are the whole of it: a cue change clears the
+ * pattern loops and the dittos, but not the speed, which decides whether a jump
+ * an S $Dx holds back is reached before its row is over. */
+static bool chase_note_entry(const TaudEngine *e, uint32_t *entries)
+{
+    uint32_t key = 1 + (((uint32_t)e->cuePos * 64 + (uint32_t)e->rowIndex) << 8 | ((uint32_t)e->tickRate & 0xff));
+    uint32_t at = (key * 2654435761u) >> 15 & (CHASE_ENTRIES - 1);
+    while (entries[at] != 0 && entries[at] != key) at = (at + 1) & (CHASE_ENTRIES - 1);
+    if (entries[at] == key) return false;
+    entries[at] = key;
+    return true;
+}
+
 /* Follow the song's own path from cue 0 row 0 and stop at the FIRST arrival
  * at (cue, row), before that row is applied. False when the song never gets
- * there: it halted, it re-entered a cue at a row it had entered it at before,
- * it went past the last cue holding anything, or the budget ran out. */
+ * there: it halted, it entered a cue as it had entered it before, it went past
+ * the last cue holding anything, or the budget ran out. */
 static bool chase_song_path(TaudEngine *e, int cue, int row)
 {
     int last = last_used_cue(e), rows;
-    /* Every (cue, row) the path has ENTERED a cue at: NUM_CUES × 64 bits. */
-    uint8_t *entries = (uint8_t *)calloc((size_t)NUM_CUES * 64 / 8, 1);
+    uint32_t *entries = (uint32_t *)calloc(CHASE_ENTRIES, sizeof *entries);
     bool reached = false;
     if (entries == NULL) { e->oom = true; return false; }
-    entries[0] = 1;
+    chase_note_entry(e, entries);
     for (rows = 0; rows < CHASE_ROW_BUDGET; rows++) {
-        int fromCue, entry;
+        int fromCue;
         bool jumps;
         if (e->cuePos == cue && e->rowIndex == row && !e->patternDelayActive) { reached = true; break; }
         chase_row(e);
@@ -495,9 +529,7 @@ static bool chase_song_path(TaudEngine *e, int cue, int row)
         if (!e->isPlaying) break;
         if (e->patternDelayActive || (!jumps && e->cuePos == fromCue)) continue;
         if (e->cuePos > last && cue <= last) break;
-        entry = e->cuePos * 64 + e->rowIndex;
-        if (entries[entry >> 3] & (1 << (entry & 7))) break;
-        entries[entry >> 3] |= (uint8_t)(1 << (entry & 7));
+        if (!chase_note_entry(e, entries)) break;
     }
     free(entries);
     return reached;
@@ -558,5 +590,6 @@ bool te_chase_tracker_row(TaudEngine *e, int cue, int row)
     e->cuePos = cue;
     e->rowIndex = row;
     te_reset_play_state(e);
+    te_fx_reset(e, true);
     return reached;
 }

@@ -211,7 +211,7 @@ The vendored decompressors keep their own (MIT) licences:
 
 ---
 
-Generated from Microtone.js 5.4.1 (engine 5b1daef134df) by
+Generated from Microtone.js 6.0.0 (engine 6c5dee571ea5) by
 `tools/make-taudplay.js`. Do not edit the engine here — edit it there and
 regenerate, or the library and the tracker stop agreeing about what a song
 sounds like.

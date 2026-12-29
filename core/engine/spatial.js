@@ -400,41 +400,41 @@ export function mirrorPanByte(az) {
 
 /**
  * Effective azimuth of a voice: its own angle plus the note-pan offset, the pan
- * envelope's offset, the instrument's random pan swing and pitch-pan offset
- * and the panbrello LFO —
+ * envelope's offset, the instrument's random pan swing and pitch-pan offset,
+ * the panbrello LFO and what the lane's controllers and effectors make of it —
  * the surround twin of the stereo path's pan sum, wrapping where that one
  * clamps. So a Y that sweeps a stereo song across the front arc sweeps a
  * surround song along the same arc, and keeps turning past its ends.
  */
 export function voiceAzimuth(voice) {
-  if (voice.hasPanEnv && voice.panEnvOn) {
+  if (voice.hasPanEnv) {
     let envPanRaw = Math.round(voice.envPan * 255.0);
     envPanRaw = envPanRaw < 0 ? 0 : envPanRaw > 255 ? 255 : envPanRaw;
     return wrapAzimuth(voice.panAzimuth + voice.notePan + envPanRaw - 128 + voice.randomPanBias +
-      voice.pitchPanBias + voice.panbrelloOffset);
+      voice.pitchPanBias + voice.panbrelloOffset + voice.ctlPan);
   }
   return wrapAzimuth(voice.panAzimuth + voice.notePan + voice.randomPanBias + voice.pitchPanBias +
-    voice.panbrelloOffset);
+    voice.panbrelloOffset + voice.ctlPan);
 }
 
 /**
  * Effective STEREO pan of a voice: the lane and note axes, the pan
- * envelope's offset, the instrument's random pan swing and pitch-pan offset
- * and the panbrello LFO,
+ * envelope's offset, the instrument's random pan swing and pitch-pan offset,
+ * the panbrello LFO and what the lane's controllers and effectors make of it,
  * clamped to the byte the equal-energy law takes. The twin of voiceAzimuth
  * above, and the ONE place that sum is written — the meters used to keep their
  * own copy of it and quietly lost the pan swing (item 155).
  */
 export function voicePanByte(voice) {
   let pan;
-  if (voice.hasPanEnv && voice.panEnvOn) {
+  if (voice.hasPanEnv) {
     let envPanRaw = Math.round(voice.envPan * 255.0);
     envPanRaw = envPanRaw < 0 ? 0 : envPanRaw > 255 ? 255 : envPanRaw;
     pan = voice.channelPan + voice.notePan + envPanRaw - 128 + voice.randomPanBias +
-      voice.pitchPanBias + voice.panbrelloOffset;
+      voice.pitchPanBias + voice.panbrelloOffset + voice.ctlPan;
   } else {
     pan = voice.channelPan + voice.notePan + voice.randomPanBias + voice.pitchPanBias +
-      voice.panbrelloOffset;
+      voice.panbrelloOffset + voice.ctlPan;
   }
   return pan < 0 ? 0 : pan > 255 ? 255 : pan;
 }
@@ -454,7 +454,8 @@ export function voiceElevation(voice) {
 
 /** A voice's share of the lane's output, as the mixer weights it. */
 function displayWeight(v) {
-  const env = v.hasVolEnv && v.volEnvOn ? v.envVolMix : 1.0;
+  if (v.fxKey) return 0.0; // an effector's key: its notes sound for it
+  const env = v.hasVolEnv ? v.envVolMix : 1.0;
   return env * v.fadeoutMix * v.currentMixVolume * v.layerMixGain *
     ((255 - v.fader) / 255.0);
 }
@@ -474,10 +475,24 @@ function isSoundingChild(ts, bg, vi) {
  *  children — visited with its display weight. */
 function forEachSoundingLayer(ts, vi, voice, fn) {
   fn(voice, displayWeight(voice));
-  if (!voice.metaForeground) return;
+  if (!voice.metaForeground && !voice.fxKey) return;
   for (const bg of ts.backgroundVoices) {
     if (bg.active && isSoundingChild(ts, bg, vi)) fn(bg, displayWeight(bg));
   }
+}
+
+/** The voice that speaks for lane `vi`'s loudness: its own, or, where that is an
+ *  effector's silent key, the loudest of the notes it plays — null when none of
+ *  them sounds. The engine's own is te_display_voice. */
+export function displayVoice(ts, vi, voice) {
+  if (!voice.fxKey) return voice;
+  let loudest = null, most = 0.0;
+  for (const bg of ts.backgroundVoices) {
+    if (!bg.active || !isSoundingChild(ts, bg, vi)) continue;
+    const w = displayWeight(bg);
+    if (w > most) { most = w; loudest = bg; }
+  }
+  return loudest;
 }
 
 /** The stereo pan the METERS show for lane `vi` (item 155.1). */

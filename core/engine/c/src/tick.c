@@ -92,35 +92,69 @@ bool te_psg_live(const TaudEngine *e)
     return false;
 }
 
-static void restart_voice(TaudEngine *e, TaudVoice *v)
+/* A voice out of sample sounds again, from silence if it had gone quiet, at
+ * the lane's level and pitch as a struck note does. */
+void te_wake_voice(TaudEngine *e, TaudVoice *v)
 {
+    if (!v->ranOut) return;
+    if (!v->active) {
+        v->active = true;
+        v->attackRampSamples = inst_is_chip(&e->instruments[v->instrumentId]) ? 0 : e->attackRampSamples;
+        v->snapMixVolume = true;
+        v->snapPlaybackRate = true;
+        v->snapPan = true;
+        /* …where its envelope and fade have got to meanwhile. */
+        v->envVolMix = v->envVolume;
+        v->envVolStep = 0.0;
+        v->fadeoutMix = v->fadeoutVolume;
+        v->fadeoutMixStep = 0.0;
+    }
+    v->ranOut = false;
+    v->rampOutSamples = 0;
+    v->rampOutGain = 0.0;
+}
+
+void te_restart_voice(TaudEngine *e, TaudVoice *v)
+{
+    if (v->takeInst != 0) te_take_waiting(e, v, -1.0);     /* Z $D111: a restart waits for no loop */
+    te_wake_voice(e, v);
     v->samplePos = v->activeSamplePlayStart;
-    v->keyOff = false;
-    v->envIndex = 0; v->envTimeSec = 0.0;
-    v->envPanIndex = 0; v->envPanTimeSec = 0.0;
-    v->envPan = v->activePanEnv[0].value / 255.0;
-    if (v->hasPitchEnv) {
-        v->envPitchValue = te_seed_pf_role(v->activePitchEnv, v->activePitchEnvLoop,
-            v->activePitchEnvSustain, &v->envPitchIndex, &v->envPitchTimeSec);
-    } else {
-        v->envPitchValue = 0.5; v->envPitchIndex = 0; v->envPitchTimeSec = 0.0;
+    v->forward = true;
+    /* The SAMPLE starts over, and nothing else of the note: its envelopes, its
+     * key-off, its fade and its auto-vibrato go on (Impulse Tracker's CommandQ
+     * writes the sample's position alone, IT_M_EFF.INC :2560; FastTracker 2's
+     * doMultiNoteRetrig calls triggerNote, never triggerInstrument). A voice
+     * whose sound te_retrig_hand_off gave to a ghost is a fresh note. */
+    if (v->retrigFresh) {
+        v->keyOff = false;
+        v->envIndex = 0; v->envTimeSec = 0.0;
+        v->envPanIndex = 0; v->envPanTimeSec = 0.0;
+        v->envPan = v->activePanEnv[0].value / 255.0;
+        if (v->hasPitchEnv) {
+            v->envPitchValue = te_seed_pf_role(v->activePitchEnv, v->activePitchEnvLoop,
+                v->activePitchEnvSustain, &v->envPitchIndex, &v->envPitchTimeSec);
+        } else {
+            v->envPitchValue = PITCH_ENV_REST; v->envPitchIndex = 0; v->envPitchTimeSec = 0.0;
+        }
+        if (v->hasFilterEnv) {
+            v->envFilterValue = te_seed_pf_role(v->activeFilterEnv, v->activeFilterEnvLoop,
+                v->activeFilterEnvSustain, &v->envFilterIndex, &v->envFilterTimeSec);
+        } else {
+            v->envFilterValue = 0.5; v->envFilterIndex = 0; v->envFilterTimeSec = 0.0;
+        }
+        v->fadeoutVolume = 1.0;
+        v->fadeoutMix = 1.0;
+        v->fadeoutMixStep = 0.0;
+        v->autoVibPhase = 0;
+        v->autoVibTicksSinceTrigger = 0;
+        memset(&v->autoVibSmooth, 0, sizeof v->autoVibSmooth);
     }
-    if (v->hasFilterEnv) {
-        v->envFilterValue = te_seed_pf_role(v->activeFilterEnv, v->activeFilterEnvLoop,
-            v->activeFilterEnvSustain, &v->envFilterIndex, &v->envFilterTimeSec);
-    } else {
-        v->envFilterValue = 0.5; v->envFilterIndex = 0; v->envFilterTimeSec = 0.0;
-    }
-    v->fadeoutVolume = 1.0;
-    v->fadeoutMix = 1.0;
-    v->fadeoutMixStep = 0.0;
-    v->autoVibPhase = 0;
-    v->autoVibTicksSinceTrigger = 0;
-    memset(&v->autoVibSmooth, 0, sizeof v->autoVibSmooth);
+    te_loops_start(v);
     v->filterY1 = 0.0; v->filterY2 = 0.0; v->filterX1 = 0.0; v->filterX2 = 0.0;
     v->right.filterY1 = 0.0; v->right.filterY2 = 0.0;
     v->right.filterX1 = 0.0; v->right.filterX2 = 0.0;
     if (v->harm != NULL) v->harm->epoch = 0;
+    if (v->harmOuter != NULL) v->harmOuter->epoch = 0;
     v->right.bitcrusherCounter = 0;
     v->right.bitcrusherHeld = 0.0;
     v->right.nesDpcmCounter = 63;
@@ -362,7 +396,7 @@ static void fire_note_action(TaudEngine *e, TaudVoice *voice, int vi)
 
 static void update_filter_cutoff(TaudVoice *v)
 {
-    if (v->hasFilterEnv && v->filterEnvOn) {
+    if (v->hasFilterEnv) {
         if (v->filterSfMode) {
             int baseCut = v->activeDefaultCutoff < 0xffff ? v->activeDefaultCutoff : 13500;
             v->currentCutoff = (int)dclamp(trunc(baseCut * v->envFilterValue), 0, 0xffff);
@@ -373,59 +407,27 @@ static void update_filter_cutoff(TaudVoice *v)
     }
 }
 
+/* What the pitch envelope adds to the note: node $80 nothing, and a step an
+ * eighth of a semitone (TAUD_ENGINE_SPEC.md §7.4). */
 static int pitch_env_delta(const TaudVoice *v)
 {
-    return v->hasPitchEnv && v->pitchEnvOn
-        ? (int)trunc(((v->envPitchValue - 0.5) * 2.0 * 16.0 * 4096.0) / 12.0)
+    return v->hasPitchEnv
+        ? (int)js_round(((v->envPitchValue - PITCH_ENV_REST) * 255.0 * 4096.0) / 96.0)
         : 0;
-}
-
-/* A layer child's (or FM operator's) place follows its parent's: the lane's
- * pan and elevation, the note's, plus the child's own offset from the
- * parent's layer. The tick pass does it every tick; the row pass also does
- * it the moment a lane's row is done (te_sync_lane_children_position), or a
- * pan column or effect on the row that triggered a metainstrument would
- * reach its children a tick late, and they would sound that first tick at
- * their patches' own pan and then glide across (engine spec §5.5). */
-void te_sync_child_position(TaudEngine *e, TaudVoice *bg, const TaudVoice *parent)
-{
-    bg->channelPan = parent->channelPan;
-    bg->rowPan = parent->rowPan;
-    bg->panbrelloOffset = parent->panbrelloOffset;
-    bg->panAzimuth = parent->panAzimuth;
-    bg->panElevation = parent->panElevation;
-    bg->notePan = te_bound_note_pan(e, parent->notePan + bg->layerRelPan);
-    bg->noteElevation = parent->noteElevation + bg->layerRelElevation;
-}
-
-void te_sync_lane_children_position(TaudEngine *e, int vi)
-{
-    const TaudVoice *lane = &e->voices[vi];
-    int i;
-    if (!lane->active) return;
-    for (i = 0; i < e->bgCount; i++) {
-        TaudVoice *bg = e->bg[i];
-        if (!bg->active || !bg->isLayerChild) continue;
-        if (bg->fmOperator ? bg->fmParent != lane : bg->sourceChannel != vi) continue;
-        te_sync_child_position(e, bg, lane);
-    }
 }
 
 /* What a row scheduled for a later tick of itself: the note cut (S $Cx), the
  * delayed note event (S $Dx) and the S $Dxny follow-up action. They fire at
  * the boundary that STARTS their tick, as a row's own events fire at the
- * boundary that starts the row (TAUD_ENGINE_SPEC.md §2.2, §6.3): the mixer's
- * clock runs this after the tick pass and the tickInRow increment, whenever
- * the row goes on. Inside the tick pass they fired a tick late (Microtone
- * item 232): S $D1 sounded at tick 2, and a delay of speed − 1 on the next
- * row's first tick. */
+ * boundary that starts the row (TAUD_ENGINE_SPEC.md §2.2, §6.3), and before
+ * that tick's effects (te_apply_tick_effects), whenever the row goes on. */
 void te_apply_tick_events(TaudEngine *e)
 {
     int vi;
     for (vi = 0; vi < TOTAL_VOICES; vi++) {
         TaudVoice *voice = &e->voices[vi];
         if (voice->cutAtTick != e->tickInRow && voice->noteDelayTick != e->tickInRow &&
-            voice->noteActionTick != e->tickInRow) continue;
+            voice->keyOffTick != e->tickInRow && voice->noteActionTick != e->tickInRow) continue;
 
         if (voice->cutAtTick == e->tickInRow) {
             te_release_fire(e, voice);
@@ -434,54 +436,10 @@ void te_apply_tick_events(TaudEngine *e)
             voice->noteWasCut = true;
         }
 
-        if (voice->noteDelayTick == e->tickInRow) {
-            /* Only a sentinel (< $20) is a case; a note — which may carry
-             * sixteenths — falls through to the trigger. */
-            switch (voice->delayedNote < 0x20 ? (int)voice->delayedNote : -1) {
-            case 0x0001:
-                te_key_off(e, voice, false);
-                break;
-            case 0x0002:
-                te_release_fire(e, voice);
-                te_start_cut_ramp(e, voice);
-                te_cut_layer_children(e, vi);
-                break;
-            case 0x0003:
-                te_release_fire(e, voice);
-                voice->noteFading = true;
-                break;
-            case 0x0004:
-                te_start_fast_fade(e, voice);
-                break;
-            default:
-                if (voice->delayedNote >= 0x0010 && voice->delayedNote <= 0x001f) {
-                    int k = (int)voice->delayedNote - 0x0010;
-                    e->pendingInterrupts |= 1u << k;
-                    e->interruptArgs[k] = (uint16_t)voice->delayedInterruptArg;
-                    break;
-                }
-                te_apply_duplicate_check(e, vi, voice->delayedInst, voice->delayedNote);
-                te_maybe_spawn_background_for_nna(e, voice, vi, voice->delayedInst);
-                te_trigger_meta_or_note(e, voice, vi, voice->delayedNote, voice->delayedInst, voice->delayedVol,
-                                        true, voice->delayedGlide);
-                /* The row's pan SET belongs to the note: it lands after the
-                 * trigger's own pan, as it does on a row without a delay. */
-                if (voice->delayedPanVal >= 0) {
-                    TaudCell pc;
-                    memset(&pc, 0, sizeof pc);
-                    pc.panEff = 0;
-                    if (e->ts_wideCells) {
-                        pc.azimuth = voice->delayedPanVal;
-                        pc.elevation = voice->delayedPanEl;
-                        te_apply_pan_column_wide(e, voice, &pc);
-                    } else {
-                        te_apply_pan_column(e, voice, voice->delayedPanVal, 0);
-                    }
-                    te_sync_lane_children_position(e, vi);
-                }
-                break;
-            }
-            voice->noteDelayTick = -1;
+        if (voice->noteDelayTick == e->tickInRow) te_begin_delayed_cell(e, vi);
+        if (voice->keyOffTick == e->tickInRow) {
+            voice->keyOffTick = -1;
+            te_key_off(e, voice, false);
         }
 
         if (voice->noteActionTick == e->tickInRow) {
@@ -506,17 +464,17 @@ static void tempo_glide_step(TaudEngine *e, double tickSec)
     }
 }
 
-/* A tick of the voice's pitch slide (E, F coarse) and tone portamento (G,
- * L): its note moves; *slid says it moved, *portaJump that a portamento
- * arrived in the step it began with (§8.8). The lane's own voices and the
- * release voices following a lane (release.c) alike. */
+/* A step of the voice's pitch slide (E, F coarse) and tone portamento (G,
+ * L), on a tick they run: its note moves; *slid says it moved, *portaJump that
+ * it is a portamento changing the note, not bending it (§8.8). The lane's own
+ * voices and the release voices following a lane (release.c) alike. */
 static void pitch_motion_tick(TaudEngine *e, TaudVoice *voice, bool *slidOut, bool *portaJumpOut)
 {
     bool slid, portaJump;
-    /* Pitch slides (E/F coarse on tick > 0). */
+    /* Pitch slides (E/F coarse). */
     slid = false;
     portaJump = false;
-    if (e->tickInRow > 0 && (voice->slideMode == 1 || voice->slideMode == 2)) {
+    if (voice->slideMode == 1 || voice->slideMode == 2) {
         double nv;
         slid = true;
         if (e->toneMode == 1) nv = te_amiga_slide_tick(voice, voice->slideArg);
@@ -527,16 +485,18 @@ static void pitch_motion_tick(TaudEngine *e, TaudVoice *voice, bool *slidOut, bo
     }
 
     /* Tone portamento (G). */
-    if (voice->tonePortaTarget >= 0 && e->tickInRow > 0) {
+    if (voice->tonePortaTarget >= 0 && voice->tonePortaSpeed > 0) {      /* (Z $D000 pauses it) */
         double target = voice->tonePortaTarget;
         int sp = voice->tonePortaSpeed;
-        bool underway = voice->portaUnderway;
+        bool underway = voice->portaUnderway, arrived;
+        double left;                                /* still to go after this step, in sp's unit */
         if (e->toneMode == 2) {
             double targetFreq, dir;
             if (voice->linearFreq < 0.0) voice->linearFreq = te_note_val_to_freq_hz(voice->noteVal);
             targetFreq = te_note_val_to_freq_hz(target);
             dir = targetFreq > voice->linearFreq ? 1.0 : -1.0;
             voice->linearFreq += dir * sp;
+            left = (targetFreq - voice->linearFreq) * dir;
             if ((dir > 0 && voice->linearFreq >= targetFreq) || (dir < 0 && voice->linearFreq <= targetFreq)) {
                 voice->linearFreq = targetFreq;
                 voice->noteVal = target;
@@ -549,6 +509,7 @@ static void pitch_motion_tick(TaudEngine *e, TaudVoice *voice, bool *slidOut, bo
         } else {
             int delta = target > voice->noteVal ? sp : -sp;
             voice->noteVal += delta;
+            left = fabs(target - voice->noteVal);
             if ((delta > 0 && voice->noteVal >= target) || (delta < 0 && voice->noteVal <= target)) {
                 voice->noteVal = target;
                 voice->tonePortaTarget = -1;
@@ -558,49 +519,249 @@ static void pitch_motion_tick(TaudEngine *e, TaudVoice *voice, bool *slidOut, bo
             voice->linearFreq = -1.0;
         }
         /* A portamento that arrives in the step it began with is a note
-         * change (the legato chain of G $FFFF), not a bend (§8.8). */
+         * change (the legato chain of G $FFFF), not a bend; and so is one
+         * whose first step leaves no more than half its own size to go: a
+         * tracker's quick glide, a leap and then what was left (§8.8). */
         slid = true;
-        portaJump = voice->tonePortaTarget < 0 && !underway;
-        voice->portaUnderway = voice->tonePortaTarget >= 0;
-    } else if (voice->tonePortaTarget < 0) {
+        arrived = voice->tonePortaTarget < 0;
+        portaJump = underway ? arrived && voice->portaQuick : arrived || 2.0 * left <= sp;
+        voice->portaUnderway = !arrived;
+        voice->portaQuick = portaJump;
+    } else {
         voice->portaUnderway = false;
+        voice->portaQuick = false;
     }
 
     *slidOut = slid;
     *portaJumpOut = portaJump;
 }
 
-void te_apply_tracker_tick(TaudEngine *e)
+/* A layer child's or an operator's tick: it takes its parent's pitch, level
+ * and place, and is let go with it. Without a parent it becomes a ghost, and
+ * an operator nothing: false = drop it. */
+static bool follow_parent(TaudEngine *e, TaudVoice *bg)
 {
-    double tickSec = 2.5 / TE_TICK_BPM(e);
-    double spt = e->rate * tickSec;
+    TaudVoice *parent = bg->fmOperator
+        ? bg->fmParent
+        : (bg->sourceChannel >= 0 && bg->sourceChannel < TOTAL_VOICES ? &e->voices[bg->sourceChannel] : NULL);
+    if (bg->fmOperator && (parent == NULL || !(parent->active || parent->ranOut) ||
+        parent->fmRig == NULL || parent->fmRig->voices[0] != parent)) {
+        bg->active = false;
+        bg->fmOperator = false;
+        bg->fmParent = NULL;
+        return false;
+    }
+    if (parent == NULL || !(parent->active || bg->fmOperator)) {
+        if (parent != NULL && !bg->keyOff && !bg->noteFading) {
+            if (parent->keyOff) {
+                te_key_off_now(e, bg, false);
+            } else if (parent->noteFading) {
+                bg->noteFading = true;
+            }
+        }
+        bg->isLayerChild = false;
+        bg->pitchGlide = PITCH_GLIDE_MOVE;
+        bg->layerPitchMod = 0;
+        bg->layerFixedNote = -1;
+        return true;
+    }
+    if (bg->layerFixedNote >= 0) {
+        bg->noteVal = bg->layerFixedNote; /* its excess is the trigger's */
+    } else {
+        /* The parent's pitch, whole, plus this entry's place against it;
+         * what a note value cannot hold goes into the excess, as at the
+         * trigger. */
+        double full = parent->noteVal + parent->pitchExcess + bg->layerRelDetune;
+        bg->noteVal = dclamp(full, 0x20, 0xffff);
+        bg->pitchExcess = full - bg->noteVal;
+    }
+    bg->layerPitchMod = parent->pitchModDelta;
+    bg->pitchGlide = parent->pitchGlide;
+    bg->basePitch = bg->noteVal;
+    bg->amigaPeriod = -1.0;
+    bg->linearFreq = -1.0;
+    if (parent->keyOff && !bg->keyOff) te_key_off_now(e, bg, false);
+    if (parent->noteFading && !bg->noteFading) bg->noteFading = true;
+    bg->channelVolume = parent->channelVolume;
+    bg->channelVolumeSet = parent->channelVolumeSet;
+    bg->channelPanSet = parent->channelPanSet;
+    bg->noteVolume = parent->noteVolume;
+    bg->rowVolume = parent->rowVolume;
+    if (bg->fxSerial != 0) {        /* an effector's note: its part of the key's volume */
+        bg->noteVolume = iclamp((int)js_round(parent->noteVolume * bg->fxVol), 0, e->volMax);
+        bg->rowVolume = iclamp((int)js_round(parent->rowVolume * bg->fxVol), 0, e->volMax);
+    }
+    /* The lane's pan and elevation, the note's, plus the child's own offset
+     * from the parent's layer. */
+    bg->channelPan = parent->channelPan;
+    bg->rowPan = parent->rowPan;
+    bg->panbrelloOffset = parent->panbrelloOffset;
+    bg->panAzimuth = parent->panAzimuth;
+    bg->panElevation = parent->panElevation;
+    bg->notePan = te_bound_note_pan(e, parent->notePan + bg->layerRelPan);
+    bg->noteElevation = parent->noteElevation + bg->layerRelElevation;
+    return true;
+}
+
+/* Q on lane vi: the note is struck again where it stands, a metainstrument's
+ * whole (spec §6 "The effects", step 13). What ran out of sample comes back
+ * with it — the lane's own voice, and the layers and operators the pool kept
+ * for it. That is ProTracker's and FastTracker 2's, and ONE OF THE TWO DELIBERATE
+ * EXCEPTIONS to following Impulse Tracker (spec §6), whose Q strikes nothing on a channel
+ * its sample's end has turned off: a converter can leave a strike out
+ * (it2taud does), but cannot write a roll into one cell. */
+static void retrigger_note(TaudEngine *e, TaudVoice *voice, int vi)
+{
+    int i;
+    /* Byte 186 bit 6: ghost the outgoing sound per its NNA first. */
+    te_retrig_hand_off(e, voice, vi);
+    te_restart_voice(e, voice);
+    for (i = 0; i < e->bgCount; i++) {
+        TaudVoice *bg = e->bg[i];
+        if (te_is_note_part(e, bg, vi)) bg->isLayerChild = true;
+        if (te_is_sounding_child(e, bg, vi)) te_restart_voice(e, bg);
+    }
+    voice->noteVolume = te_apply_retrig_vol_mod(voice->noteVolume, voice->retrigVolMod, e->volStep, e->volMax);
+    voice->rowVolume = voice->noteVolume;
+}
+
+/* Q's countdown on lane vi, Impulse Tracker's (IT_M_EFF.INC InitCommandQ,
+ * CommandQ): a note on the row, or a delayed one struck on this tick, loads
+ * it; any other tick of a Q row counts it down and strikes at 0. It stands
+ * still on rows without a Q and no note resets it. */
+static void retrigger_tick(TaudEngine *e, TaudVoice *voice, int vi)
+{
+    if (voice->retrigActive && !voice->noteWasCut) {
+        if (voice->retrigLoad) {
+            voice->retrigCounter = voice->retrigInterval;
+        } else if (--voice->retrigCounter <= 0) {
+            voice->retrigCounter = voice->retrigInterval;
+            if (voice->active || voice->ranOut) retrigger_note(e, voice, vi);
+        }
+    }
+    voice->retrigLoad = false;
+}
+
+/* A fine slide's step still to be heard (§8.8): this tick's share of it, so
+ * the row's last tick lands on the note. True when there was any. */
+static bool fine_slide_share(TaudEngine *e, TaudVoice *v, bool stepped)
+{
+    int left = e->tickRate + e->finePatternDelayExtra - e->tickInRow;
+    if (v->fineSlideLag == 0.0) return false;
+    if (left <= 1 || stepped) v->fineSlideLag = 0.0;
+    else v->fineSlideLag -= v->fineSlideLag / left;
+    return true;
+}
+
+/* The voice's pitch and filter for the tick now starting: its note with what
+ * the effects laid over it, the auto-vibrato, the pitch envelope and the
+ * lane's controllers. */
+static void compose_voice(TaudEngine *e, TaudVoice *v, double pitch)
+{
+    double finalPitch;
+    te_mod_update(e, v);
+    finalPitch = dclamp(pitch + te_advance_auto_vibrato(e, v) + pitch_env_delta(v) + v->ctlPitch, 0x20, 0xffff);
+    v->playbackRate = te_compute_playback_rate(e, v, finalPitch, e->tuningRatio);
+    if (v->snapPlaybackRate) v->currentPlaybackRate = v->playbackRate;  /* its first frame moves by it too */
+    v->renderPitch = finalPitch;
+    update_filter_cutoff(v);
+    te_refresh_voice_filter(e, v);
+}
+
+/* Whether a tick counts for the invert loop (S $F0xx) and for the funk repeat
+ * (Z $Ffxx), ProTracker's EFx of 1.1B and of 1.0: every tick but a row's first,
+ * and that one on the row of the command and on a pattern delay's repeats. So
+ * the TRACKERS play it: 1.0C (unpacked, $C182), 1.1A ($F324), 1.1B ($F4EC) and
+ * Detron's 2.3D ($14832) call it from the later ticks' routine alone ($B9EA,
+ * $EACA, $EC86, $1405E), before the tick's effects, and EFx runs into it. The
+ * published playroutines, and the one 2.3D saves with an executable module
+ * ($1795A), run it on the first tick as well. */
+static bool efx_tick_counts(const TaudEngine *e, bool onRow)
+{
+    return e->tickInRow != 0 || e->patternDelayActive || onRow;
+}
+
+/* Invert loop (S $F0xx). */
+static void invert_loop_tick(TaudEngine *e)
+{
+    int vi;
+    for (vi = 0; vi < TOTAL_VOICES; vi++) {
+        TaudVoice *voice = &e->voices[vi];
+        TaudInst *inst;
+        if (voice->invertSpeed == 0 || !voice->active) continue;
+        if (!efx_tick_counts(e, voice->invertOnRow)) continue;
+        inst = &e->instruments[voice->instrumentId];
+        if (voice->activeSampleLoopEnd <= voice->activeSampleLoopStart) continue;
+        voice->invertAccumulator += voice->invertSpeed;
+        if (voice->invertAccumulator >= 0x80) {
+            int loopLen = imax(voice->activeSampleLoopEnd - voice->activeSampleLoopStart, 1);
+            voice->invertAccumulator = 0;
+            voice->invertWritePos = (voice->invertWritePos + 1) % loopLen;
+            te_inst_toggle_invert_bit(inst, voice->invertWritePos, loopLen);
+        }
+    }
+}
+
+/* Funk repeat (Z $Ffxx): the pointer the loop's next restart takes. */
+static void funk_repeat_tick(TaudEngine *e)
+{
+    int vi;
+    for (vi = 0; vi < TOTAL_VOICES; vi++) {
+        TaudVoice *voice = &e->voices[vi];
+        int mode, loopStart, loopLen, sampleLen;
+        if (voice->funkSpeed == 0 || !voice->active) continue;
+        if (!efx_tick_counts(e, voice->funkOnRow)) continue;
+        mode = voice->activeLoopMode & 3;
+        if (mode != 1 && mode != 2) continue;
+        loopStart = voice->activeSampleLoopStart;
+        loopLen = voice->activeSampleLoopEnd - loopStart;
+        sampleLen = voice->activeSampleLength;
+        if (loopLen <= 0 || loopStart + loopLen > sampleLen) continue;
+        voice->funkAccumulator = (voice->funkAccumulator + voice->funkSpeed) & 0xff;
+        if ((voice->funkAccumulator & 0x80) != 0) {
+            voice->funkAccumulator = 0;
+            voice->funkWalk = te_funk_walk_step(voice->funkMode, voice->funkWalk, loopStart, loopLen, sampleLen);
+            voice->funkPos = te_funk_walk_pointer(e, voice->funkMode, voice->funkWalk, loopStart, loopLen, sampleLen);
+        }
+    }
+}
+
+/* The effects of the tick now STARTING (TAUD_ENGINE_SPEC.md §6 "The effects"), run at the
+ * boundary that starts it, after the row's events or the ones scheduled for
+ * it — where every classic tracker runs them. Which of them act on a row's
+ * first tick is Impulse Tracker's rule: the slides rest, the oscillators, the
+ * tremor and the retrigger do not. Until 6.0.0 they ran at the END of a tick,
+ * one too late. */
+void te_apply_tick_effects(TaudEngine *e)
+{
     int vi, i;
 
-    tempo_glide_step(e, tickSec);
-    te_release_tick(e, tickSec);
+    te_fx_tick(e);
+    invert_loop_tick(e);
+    funk_repeat_tick(e);
 
     for (vi = 0; vi < TOTAL_VOICES; vi++) {
         TaudVoice *voice = &e->voices[vi];
-        double pitchToMixer, finalPitch;
-        int autoVibDelta;
-        bool slid, portaJump, lagged;
-        if (!voice->active && voice->noteDelayTick < 0 && voice->noteActionTick < 0) continue;
+        double pitchToMixer;
+        bool slid = false, portaJump = false, lagged, stepped;
+        /* A slide moves nothing on a row's first tick, nor on the tick a
+         * delayed note is struck: that is the note's first. */
+        bool sliding = e->tickInRow > voice->cellTick;
+        bool restarted = !voice->active;
 
-        if (!voice->active) {
-            te_advance_envelope(e, voice, tickSec);
-            voice->envVolStep = spt > 0.0 ? (voice->envVolume - voice->envVolMix) / spt : 0.0;
-            continue;
+        if (restarted) {
+            retrigger_tick(e, voice, vi);
+            if (!voice->active) continue;
         }
 
-        pitch_motion_tick(e, voice, &slid, &portaJump);
+        if (sliding) pitch_motion_tick(e, voice, &slid, &portaJump);
 
-        /* Volume slides (D coarse on tick > 0). */
-        if (e->tickInRow > 0 && voice->slideMode == 5) {
-            voice->noteVolume = iclamp(voice->noteVolume + voice->slideArg * e->volStep, 0, e->volMax);
-            voice->rowVolume = voice->noteVolume;
-        }
-
-        if (e->tickInRow > 0) {
+        if (sliding) {
+            /* Volume slides (D coarse). */
+            if (voice->volSlide != 0) {
+                voice->noteVolume = iclamp(voice->noteVolume + voice->volSlide * e->volStep, 0, e->volMax);
+                voice->rowVolume = voice->noteVolume;
+            }
             if (voice->volColSlideUp != 0) {
                 voice->noteVolume = imin(voice->noteVolume + voice->volColSlideUp, e->volMax);
                 voice->rowVolume = voice->noteVolume;
@@ -625,39 +786,30 @@ void te_apply_tracker_tick(TaudEngine *e)
             }
         }
 
-        /* Tremor (I). */
+        /* Tremor (I): the phase this tick is in, then one tick of it gone.
+         * The gate is this tick's: an ON tick plays the note volume again. */
         if (voice->tremorOn != 0) {
-            int limit;
-            voice->tremorTickInPhase++;
-            limit = voice->tremorPhaseOn ? voice->tremorOnTime : voice->tremorOffTime;
+            int limit = voice->tremorPhaseOn ? voice->tremorOnTime : voice->tremorOffTime;
             if (voice->tremorTickInPhase >= limit) {
                 voice->tremorTickInPhase = 0;
                 voice->tremorPhaseOn = !voice->tremorPhaseOn;
             }
-            /* The gate is this tick's: an ON tick plays the note volume
-             * again, or the first OFF tick would mute the rest of the row. */
+            voice->tremorTickInPhase++;
             voice->rowVolume = voice->tremorPhaseOn ? voice->noteVolume : 0;
         }
 
-        /* Vibrato (H/U). */
+        /* The oscillators (H/U, R, Y) step, then are read, on every tick. */
         pitchToMixer = voice->noteVal;
         if (voice->vibratoActive) {
-            int sine = te_lfo_sample_wide(e, voice->vibratoLfoPos, voice->vibratoWave, &voice->vibratoSmooth);
-            int pitchDelta = asr32(sine * voice->mem.huDepth, voice->vibratoFineShift);
-            pitchToMixer = dclamp(voice->noteVal + pitchDelta, 0x20, 0xffff);
+            int sine, pitchDelta;
             voice->vibratoLfoPos = te_advance_lfo_phase(voice->vibratoLfoPos, voice->mem.huSpeed);
+            sine = te_lfo_sample_wide(e, voice->vibratoLfoPos, voice->vibratoWave, &voice->vibratoSmooth);
+            pitchDelta = asr32(sine * voice->mem.huDepth, voice->vibratoFineShift - (voice->vibratoWide ? 2 : 0));
+            pitchToMixer = dclamp(voice->noteVal + pitchDelta, 0x20, 0xffff);
         }
 
-        /* A fine slide's step still to be heard (§8.8): this tick's share of
-         * it, so the row's last tick lands on the note (effects.c
-         * fine_slide_retarget took the row's first share). */
-        lagged = voice->fineSlideLag != 0.0;
-        if (lagged) {
-            int left = e->tickRate + e->finePatternDelayExtra - 1 - e->tickInRow;
-            if (left <= 1 || voice->arpActive || voice->glissandoOn) voice->fineSlideLag = 0.0;
-            else voice->fineSlideLag -= voice->fineSlideLag / left;
-            pitchToMixer = dclamp(pitchToMixer + voice->fineSlideLag, 0x20, 0xffff);
-        }
+        lagged = fine_slide_share(e, voice, voice->arpActive || voice->glissandoOn);
+        if (lagged) pitchToMixer = dclamp(pitchToMixer + voice->fineSlideLag, 0x20, 0xffff);
 
         /* Glissando (S $1x). */
         if (voice->glissandoOn) {
@@ -665,140 +817,76 @@ void te_apply_tracker_tick(TaudEngine *e)
             pitchToMixer = iclamp((semis * 4096) / 12, 0x20, 0xffff);
         }
 
-        /* Tremolo (R). */
         if (voice->tremoloActive) {
-            int sine = te_lfo_sample_wide(e, voice->tremoloLfoPos, voice->tremoloWave, &voice->tremoloSmooth);
-            int volDelta = asr32(sine * voice->mem.rDepth, 9);
-            voice->rowVolume = iclamp(voice->noteVolume + volDelta * e->volStep, 0, e->volMax);
+            int sine, volDelta;
             voice->tremoloLfoPos = te_advance_lfo_phase(voice->tremoloLfoPos, voice->mem.rSpeed);
+            sine = te_lfo_sample_wide(e, voice->tremoloLfoPos, voice->tremoloWave, &voice->tremoloSmooth);
+            volDelta = asr32(sine * voice->mem.rDepth, 9);
+            voice->rowVolume = iclamp(voice->noteVolume + volDelta * e->volStep, 0, e->volMax);
         }
 
-        /* Panbrello (Y). */
         if (voice->panbrelloActive) {
-            int sine = te_lfo_sample_wide(e, voice->panbrelloLfoPos, voice->panbrelloWave, &voice->panbrelloSmooth);
+            int sine;
+            if ((voice->panbrelloWave & 7) == LFO_WAVE_RANDOM) {
+                /* The speed is how many ticks a value is held; the phase counts
+                 * them down (IT_M_EFF.INC CommandY). */
+                if (--voice->panbrelloLfoPos <= 0) {
+                    voice->panbrelloLfoPos = voice->mem.ySpeed;
+                    voice->panbrelloSmooth.last = te_lfo_sample_wide(e, 0, voice->panbrelloWave, &voice->panbrelloSmooth);
+                }
+                sine = voice->panbrelloSmooth.last;
+            } else {
+                voice->panbrelloLfoPos = te_advance_lfo_phase(voice->panbrelloLfoPos, voice->mem.ySpeed);
+                sine = te_lfo_sample_wide(e, voice->panbrelloLfoPos, voice->panbrelloWave, &voice->panbrelloSmooth);
+            }
             voice->panbrelloOffset = asr32(sine * voice->mem.yDepth, 7);
-            voice->panbrelloLfoPos = te_advance_lfo_phase(voice->panbrelloLfoPos, voice->mem.ySpeed);
-        } else {
-            voice->panbrelloOffset = 0;
-        }
+        }                   /* and holds, till a note or a pan command (spatial.c) */
 
-        /* Arpeggio (J). */
+        /* Arpeggio (J): a row's first tick is the note. */
         if (voice->arpActive) {
-            int voiceIdx = e->tickInRow % 3;
+            int voiceIdx = (e->tickInRow - voice->cellTick) % 3;
             int arpDelta = voiceIdx == 1 ? voice->arpOff1 : voiceIdx == 2 ? voice->arpOff2 : 0;
             pitchToMixer = dclamp(voice->basePitch + arpDelta, 0x20, 0xffff);
             voice->lastArpVoice = voiceIdx;
         }
 
-        /* Q retrigger — a metainstrument retriggers whole. */
-        if (voice->retrigActive && !voice->noteWasCut) {
-            voice->retrigCounter++;
-            if (voice->retrigCounter >= voice->retrigInterval) {
-                voice->retrigCounter = 0;
-                /* Byte 186 bit 6: ghost the outgoing sound per its NNA first. */
-                te_retrig_hand_off(e, voice, vi);
-                restart_voice(e, voice);
-                for (i = 0; i < e->bgCount; i++) {
-                    if (te_is_sounding_child(e, e->bg[i], vi)) restart_voice(e, e->bg[i]);
-                }
-                voice->noteVolume = te_apply_retrig_vol_mod(voice->noteVolume, voice->retrigVolMod, e->volStep, e->volMax);
-                voice->rowVolume = voice->noteVolume;
+        if (!restarted) retrigger_tick(e, voice, vi);
+
+        if (e->fx != NULL) {        /* what an effector's controls make of the note */
+            double gain = te_fx_gain(e, vi);
+            pitchToMixer = dclamp(pitchToMixer + te_fx_pitch(e, vi), 0x20, 0xffff);
+            if (gain != 1.0) {
+                int base = voice->tremorOn != 0 || voice->tremoloActive ? voice->rowVolume : voice->noteVolume;
+                voice->rowVolume = iclamp((int)js_round(base * gain), 0, e->volMax);
             }
         }
 
         voice->pitchModDelta = pitchToMixer - voice->noteVal;
-
-        autoVibDelta = te_advance_auto_vibrato(e, voice);
-        finalPitch = dclamp(pitchToMixer + autoVibDelta + pitch_env_delta(voice), 0x20, 0xffff);
-        voice->playbackRate = te_compute_playback_rate(e, voice, finalPitch, e->tuningRatio);
-        voice->renderPitch = finalPitch;
-        /* A slide's step glides over the whole tick whatever its size; an
-         * arpeggio or glissando on top makes the pitch STEP, so not then. */
-        voice->pitchGlideWhole = (lagged || (slid && !portaJump)) && !voice->arpActive && !voice->glissandoOn;
-
-        update_filter_cutoff(voice);
-        te_refresh_voice_filter(e, voice);
-
-        /* The mixer glides fadeoutMix to the new value across the tick, so
-         * the voice ends on the tick AFTER the multiplier reaches 0. */
-        if (voice->keyOff || voice->noteFading) {
-            int fadeStep = voice->activeFadeoutStep;
-            if (fadeStep > 0) {
-                if (voice->fadeoutVolume <= 0.0) voice->active = false;
-                else voice->fadeoutVolume = dmax(voice->fadeoutVolume - fadeStep / 1024.0, 0.0);
-            }
-        }
-        voice->fadeoutMixStep = spt > 0.0 ? (voice->fadeoutVolume - voice->fadeoutMix) / spt : 0.0;
-
-        te_advance_envelope(e, voice, tickSec);
-        voice->envVolStep = spt > 0.0 ? (voice->envVolume - voice->envVolMix) / spt : 0.0;
-        te_advance_pitch_envelope(voice, tickSec);
-        te_advance_filter_envelope(voice, tickSec);
+        compose_voice(e, voice, pitchToMixer);
+        /* A slide's step glides over the whole tick whatever its size, and a
+         * change of note is over at once: a quick portamento's, and each of an
+         * arpeggio's or a glissando's, the one back to the note included. */
+        stepped = voice->arpActive || voice->glissandoOn;
+        voice->pitchGlide = stepped || voice->pitchStepped ? PITCH_GLIDE_NOTE
+                          : lagged || (slid && !portaJump) ? PITCH_GLIDE_SLIDE
+                          : portaJump ? PITCH_GLIDE_NOTE : PITCH_GLIDE_MOVE;
+        voice->pitchStepped = stepped;
     }
 
-    /* Tempo slide — once per tick at the playhead level. */
-    for (vi = 0; vi < TOTAL_VOICES; vi++) {
-        TaudVoice *voice = &e->voices[vi];
-        if (voice->tempoSlideDir != 0 && e->tickInRow > 0) {
-            int tempoByte = iclamp(e->bpm - 0x19 + voice->tempoSlideDir * voice->tempoSlideAmount, 0, 0xff);
-            e->bpm = iclamp(tempoByte + 0x19, 25, 280);
-        }
-    }
-
-    /* Global volume slide (W coarse). */
     if (e->tickInRow > 0) {
+        /* Tempo slide (T $00xx) and global volume slide (W coarse), once per
+         * tick at the playhead level. */
         for (vi = 0; vi < TOTAL_VOICES; vi++) {
             TaudVoice *voice = &e->voices[vi];
+            if (e->tickInRow <= voice->cellTick) continue;     /* its cell's own first tick */
+            if (voice->tempoSlideDir != 0) {
+                int tempoByte = iclamp(e->bpm - 0x19 + voice->tempoSlideDir * voice->tempoSlideAmount, 0, 0xff);
+                e->bpm = iclamp(tempoByte + 0x19, 25, 280);
+            }
             if (voice->wSlideDir != 0) {
                 e->globalVolume = iclamp(e->globalVolume + voice->wSlideDir * voice->wSlideAmount, 0, 0xff);
             }
         }
-    }
-
-    /* PSG waveform auto-advance (§5.5.4): the tick's first quarter. The mixer
-     * runs the other three at their own frames. */
-    e->psgQuarter = 0;
-    te_psg_quarter_pass(e);
-
-    /* Invert loop (S $F0xx). */
-    for (vi = 0; vi < TOTAL_VOICES; vi++) {
-        TaudVoice *voice = &e->voices[vi];
-        TaudInst *inst;
-        if (voice->invertSpeed == 0 || !voice->active) continue;
-        inst = &e->instruments[voice->instrumentId];
-        if (voice->activeSampleLoopEnd <= voice->activeSampleLoopStart) continue;
-        voice->invertAccumulator += voice->invertSpeed;
-        if (voice->invertAccumulator >= 0x80) {
-            int loopLen = imax(voice->activeSampleLoopEnd - voice->activeSampleLoopStart, 1);
-            voice->invertAccumulator = 0;
-            voice->invertWritePos = (voice->invertWritePos + 1) % loopLen;
-            te_inst_toggle_invert_bit(inst, voice->invertWritePos, loopLen);
-        }
-    }
-
-    /* Funk repeat (Z $Ffxx). */
-    for (vi = 0; vi < TOTAL_VOICES; vi++) {
-        TaudVoice *voice = &e->voices[vi];
-        int mode, loopStart, loopLen, sampleLen;
-        if (voice->funkSpeed == 0 || !voice->active) continue;
-        mode = voice->activeLoopMode & 3;
-        if (mode != 1 && mode != 2) continue;
-        loopStart = voice->activeSampleLoopStart;
-        loopLen = voice->activeSampleLoopEnd - loopStart;
-        sampleLen = voice->activeSampleLength;
-        if (loopLen <= 0 || loopStart + loopLen > sampleLen) continue;
-        voice->funkAccumulator = (voice->funkAccumulator + voice->funkSpeed) & 0xff;
-        if ((voice->funkAccumulator & 0x80) != 0) {
-            voice->funkAccumulator = 0;
-            voice->funkWalk = te_funk_walk_step(voice->funkMode, voice->funkWalk, loopStart, loopLen, sampleLen);
-            voice->funkPos = te_funk_walk_pointer(e, voice->funkMode, voice->funkWalk, loopStart, loopLen, sampleLen);
-        }
-    }
-
-    /* Sample modification (notefx 2 / 3), lane-clocked. */
-    for (vi = 0; vi < TOTAL_VOICES; vi++) advance_sample_mod(e, &e->voices[vi]);
-    for (i = 0; i < e->bgCount; i++) {
-        if (e->bg[i]->isLayerChild) advance_sample_mod(e, e->bg[i]);
     }
 
     /* Release voices following their lane (release.c): the lane's slides and
@@ -808,94 +896,95 @@ void te_apply_tracker_tick(TaudEngine *e)
      * the glide's share (a follower is no layer child). */
     for (i = 0; i < e->bgCount; i++) {
         TaudVoice *bg = e->bg[i];
-        bool slid, portaJump, lagged;
+        bool slid = false, portaJump = false, lagged;
         if (!bg->active || !bg->relFollow) continue;
-        pitch_motion_tick(e, bg, &slid, &portaJump);
-        lagged = bg->fineSlideLag != 0.0;
-        if (lagged) {
-            int left = e->tickRate + e->finePatternDelayExtra - 1 - e->tickInRow;
-            if (left <= 1) bg->fineSlideLag = 0.0;
-            else bg->fineSlideLag -= bg->fineSlideLag / left;
+        if (e->tickInRow > e->voices[iclamp(bg->sourceChannel, 0, TOTAL_VOICES - 1)].cellTick) {
+            pitch_motion_tick(e, bg, &slid, &portaJump);
         }
+        lagged = fine_slide_share(e, bg, false);
         bg->layerPitchMod = dclamp(bg->noteVal + bg->fineSlideLag, 0x20, 0xffff) - bg->noteVal;
         bg->pitchModDelta = bg->layerPitchMod;
-        bg->pitchGlideWhole = lagged || (slid && !portaJump);
+        bg->pitchGlide = lagged || (slid && !portaJump) ? PITCH_GLIDE_SLIDE
+                       : portaJump ? PITCH_GLIDE_NOTE : PITCH_GLIDE_MOVE;
     }
 
-    /* Background (NNA-ghost) voices: passive maintenance only. */
+    /* The background voices: a layer child or an operator takes its parent's
+     * pitch, level and place; a ghost keeps its own. */
     for (i = e->bgCount - 1; i >= 0; i--) {
         TaudVoice *bg = e->bg[i];
-        int autoVibDelta;
-        double finalPitch;
-        bool fadedOut;
-        if (!bg->active) { te_bg_remove_at(e, i); continue; }
-        if (bg->isLayerChild) {
-            TaudVoice *parent = bg->fmOperator
-                ? bg->fmParent
-                : (bg->sourceChannel >= 0 && bg->sourceChannel < TOTAL_VOICES ? &e->voices[bg->sourceChannel] : NULL);
-            if (bg->fmOperator && (parent == NULL || !parent->active ||
-                parent->fmRig == NULL || parent->fmRig->voices[0] != parent)) {
-                bg->active = false;
-                bg->fmOperator = false;
-                bg->fmParent = NULL;
-                te_bg_remove_at(e, i);
-                continue;
-            }
-            if (parent == NULL || !parent->active) {
-                if (parent != NULL && !bg->keyOff && !bg->noteFading) {
-                    if (parent->keyOff) {
-                        te_key_off(e, bg, false);
-                    } else if (parent->noteFading) {
-                        bg->noteFading = true;
-                    }
+        if (!bg->active) continue;
+        if (bg->isLayerChild && !follow_parent(e, bg)) { te_bg_remove_at(e, i); continue; }
+        compose_voice(e, bg, bg->noteVal + bg->layerPitchMod);
+    }
+}
+
+/* The clocks a tick moves on as it ENDS (§6 "The clocks"): the envelopes and the fadeout,
+ * each with the slope that glides it over the tick to come, the sample
+ * modifications, and the pool's housekeeping. A note struck at the boundary
+ * this runs before keeps its envelopes' first values for its first tick. */
+void te_apply_tracker_tick(TaudEngine *e)
+{
+    double tickSec = 2.5 / TE_TICK_BPM(e);
+    double spt = e->rate * tickSec;
+    int vi, i;
+
+    tempo_glide_step(e, tickSec);
+    te_release_tick(e, tickSec);
+
+    for (vi = 0; vi < TOTAL_VOICES; vi++) {
+        TaudVoice *voice = &e->voices[vi];
+        if (!voice->active && !voice->ranOut && voice->noteDelayTick < 0 && voice->noteActionTick < 0) continue;
+
+        /* (Ahead of the fade, which may wait for the envelope's end: te_fading.) */
+        te_advance_envelope(e, voice, tickSec);
+        voice->envVolStep = spt > 0.0 ? (voice->envVolume - voice->envVolMix) / spt : 0.0;
+        /* The mixer glides fadeoutMix to the new value across the tick, so
+         * the voice ends on the tick AFTER the multiplier reaches 0. (Out of
+         * sample, the note's clocks go on: a Q strikes it where they are.) */
+        if (voice->active || voice->ranOut) {
+            if (te_fading(voice)) {
+                int fadeStep = voice->activeFadeoutStep;
+                if (fadeStep > 0) {
+                    if (voice->fadeoutVolume <= 0.0) voice->active = voice->ranOut = false;
+                    else voice->fadeoutVolume = dmax(voice->fadeoutVolume - fadeStep / 1024.0, 0.0);
                 }
-                bg->isLayerChild = false;
-                bg->pitchGlideWhole = false;
-                bg->layerPitchMod = 0;
-                bg->layerFixedNote = -1;
-            } else {
-                if (bg->layerFixedNote >= 0) {
-                    bg->noteVal = bg->layerFixedNote; /* its excess is the trigger's */
-                } else {
-                    /* The parent's pitch, whole, plus this entry's place
-                     * against it; what a note value cannot hold goes into
-                     * the excess, as at the trigger. */
-                    double full = parent->noteVal + parent->pitchExcess + bg->layerRelDetune;
-                    bg->noteVal = dclamp(full, 0x20, 0xffff);
-                    bg->pitchExcess = full - bg->noteVal;
-                }
-                bg->layerPitchMod = parent->pitchModDelta;
-                bg->pitchGlideWhole = parent->pitchGlideWhole;
-                bg->basePitch = bg->noteVal;
-                bg->amigaPeriod = -1.0;
-                bg->linearFreq = -1.0;
-                if (parent->keyOff && !bg->keyOff) te_key_off(e, bg, false);
-                if (parent->noteFading && !bg->noteFading) bg->noteFading = true;
-                bg->channelVolume = parent->channelVolume;
-                bg->channelVolumeSet = parent->channelVolumeSet;
-                bg->channelPanSet = parent->channelPanSet;
-                bg->noteVolume = parent->noteVolume;
-                bg->rowVolume = parent->rowVolume;
-                te_sync_child_position(e, bg, parent);
             }
+            voice->fadeoutMixStep = spt > 0.0 ? (voice->fadeoutVolume - voice->fadeoutMix) / spt : 0.0;
+            te_advance_pitch_envelope(voice, tickSec);
+            te_advance_filter_envelope(voice, tickSec);
         }
+    }
+
+    /* PSG waveform auto-advance (§5.5.4): the tick's first quarter. The mixer
+     * runs the other three at their own frames. */
+    e->psgQuarter = 0;
+    te_psg_quarter_pass(e);
+
+    /* Sample modification (notefx 2 / 3), lane-clocked. */
+    for (vi = 0; vi < TOTAL_VOICES; vi++) advance_sample_mod(e, &e->voices[vi]);
+    for (i = 0; i < e->bgCount; i++) {
+        if (e->bg[i]->isLayerChild) advance_sample_mod(e, e->bg[i]);
+    }
+
+    /* Background voices: a ghost, a layer child, an operator, a release. */
+    for (i = e->bgCount - 1; i >= 0; i--) {
+        TaudVoice *bg = e->bg[i];
+        bool fading, fadedOut;
+        /* Out of sample, but still part of the note its lane sounds: it waits
+         * there for a retrigger (Q), its clocks going on. */
+        if (!bg->active && !te_is_parked(e, bg)) { te_bg_remove_at(e, i); continue; }
         te_advance_envelope(e, bg, tickSec);
         bg->envVolStep = spt > 0.0 ? (bg->envVolume - bg->envVolMix) / spt : 0.0;
         te_advance_pitch_envelope(bg, tickSec);
         te_advance_filter_envelope(bg, tickSec);
         /* Faded out on an EARLIER tick: its glide to silence is done. */
-        fadedOut = (bg->keyOff || bg->noteFading) && bg->fadeoutVolume <= 0.0;
-        if (bg->keyOff || bg->noteFading) {
+        fading = te_fading(bg);
+        fadedOut = fading && bg->fadeoutVolume <= 0.0;
+        if (fading) {
             int fadeStep = bg->activeFadeoutStep;
             if (fadeStep > 0) bg->fadeoutVolume = dmax(bg->fadeoutVolume - fadeStep / 1024.0, 0.0);
         }
         bg->fadeoutMixStep = spt > 0.0 ? (bg->fadeoutVolume - bg->fadeoutMix) / spt : 0.0;
-        autoVibDelta = te_advance_auto_vibrato(e, bg);
-        finalPitch = dclamp(bg->noteVal + bg->layerPitchMod + autoVibDelta + pitch_env_delta(bg), 0x20, 0xffff);
-        bg->playbackRate = te_compute_playback_rate(e, bg, finalPitch, e->tuningRatio);
-        bg->renderPitch = finalPitch;
-        update_filter_cutoff(bg);
-        te_refresh_voice_filter(e, bg);
         if (fadedOut) {
             bg->active = false;
             te_bg_remove_at(e, i);

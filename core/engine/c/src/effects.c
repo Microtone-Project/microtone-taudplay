@@ -1,5 +1,7 @@
 /* Effect-column dispatch — port of effects.js. */
 
+#include <string.h>
+
 #include "taud_internal.h"
 
 static inline int resolve_arg(int arg, int mem) { return arg != 0 ? arg : mem; }
@@ -23,37 +25,67 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg);
 static void apply_sample_mod_effect(TaudEngine *e, TaudVoice *voice, int vi, int rawArg, bool invert, int ext, bool hasExt);
 static void apply_filter_param_effect(TaudEngine *e, TaudVoice *voice, int vi, int rawArg, bool isResonance);
 
-/* What the last tick pass laid over a note that was `was` — vibrato,
- * auto-vibrato, the pitch envelope — without a fine slide's lag, so a row
- * that moves the note keeps them (§8.8). An arpeggio or a glissando makes the
- * pitch step on purpose, so a row move under one starts from the bare note. */
-static double held_pitch_mods(const TaudVoice *voice, double was)
-{
-    if (voice->arpActive || voice->glissandoOn || !(voice->renderPitch > 0)) return 0.0;
-    return voice->renderPitch - was - voice->fineSlideLag;
-}
-
 /* A fine slide moved the note on the row's first tick, from `was` (§8.8, "A
  * slide is motion, not an event"). The note moves at once; what SOUNDS hears
  * the step across the row: the lag holds what is still to come, each of the
- * row's ticks takes its share and glides it over the tick, as a coarse
- * slide's step is glided, so a row of fine slides is one line and not a
- * staircase. A note struck on this row, a single-tick row, an arpeggio or a
- * glissando: the step is heard at once, as before. */
-static void fine_slide_retarget(TaudEngine *e, TaudVoice *voice, double was)
+ * row's ticks takes its share (tick.c fine_slide_share) and glides it over
+ * the tick, as a coarse slide's step is glided, so a row of fine slides is
+ * one line and not a staircase. A note struck on this row begins at its slid
+ * pitch. */
+static void fine_slide_lag(TaudVoice *voice, double was)
 {
-    double mods = held_pitch_mods(voice, was);
-    int ticks = e->tickRate + e->finePatternDelayExtra;
-    bool stepped = voice->snapPlaybackRate || voice->arpActive || voice->glissandoOn;
-    if (stepped || ticks <= 1) {
-        voice->fineSlideLag = 0.0;
-    } else {
-        voice->fineSlideLag -= voice->noteVal - was;
-        voice->fineSlideLag -= voice->fineSlideLag / ticks;
+    if (voice->snapPlaybackRate) voice->fineSlideLag = 0.0;
+    else voice->fineSlideLag -= voice->noteVal - was;
+}
+
+/* A volume slide by 15 ($F0 up, $0F down; D, K and L) runs on the row's first
+ * tick as well: Impulse Tracker's rule and Scream Tracker 3's (IT_M_EFF.INC
+ * InitCommandD8, InitCommandD9). */
+static void slide_by_15(TaudEngine *e, TaudVoice *voice, int nibbles)
+{
+    int step = nibbles == 0xf0 ? 0xf : nibbles == 0x0f ? -0xf : 0;
+    if (step == 0) return;
+    voice->noteVolume = iclamp(voice->noteVolume + step * e->volStep, 0, e->volMax);
+    voice->rowVolume = voice->noteVolume;
+}
+
+/* Z $Dxyz — the plumbing commands: one plain thing each, done to the lane, that
+ * a converter needs and a song written in Taud does not. What is not defined
+ * here does nothing, for ever: a file may hold one of a later version's. */
+static void plumbing(TaudEngine *e, TaudVoice *voice, int vi, int what, int arg)
+{
+    switch (what) {
+    case 0x0:
+        /* $D000 — the glide stands still: its target and G's memory stay, so the
+         * next G or L goes on with it. */
+        if (arg == 0) voice->tonePortaSpeed = 0;
+        break;
+    /* $D100 — the row's instrument without a strike — and the setting $D11x are
+     * read with the row's instrument (row.c take_sample, wait_for_loop), and
+     * $DFFF by the strike itself. */
+    case 0xf: {
+        /* $DFxx — the envelopes at tick $xx; $00 lets the note begin over, held
+         * again and unfaded, a stopped envelope running again (as
+         * InitPlayInstrument writes the flags afresh). A pattern delay's
+         * repetition does not put them back. */
+        double t = arg * 2.5 / TE_TICK_BPM(e);
+        const double sec[4] = { t, t, t, t };
+        if (arg == 0xff || e->patternDelayActive) break;
+        FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
+            te_env_seek(v, sec);
+            if (arg == 0) {
+                v->volEnvOn = v->panEnvOn = v->pitchEnvOn = v->filterEnvOn = true;
+                v->keyOff = false;
+                v->noteFading = false;
+                v->fadeoutVolume = 1.0;
+                v->fadeoutMix = 1.0;
+                v->fadeoutMixStep = 0.0;
+            }
+        });
+        break;
     }
-    voice->pitchGlideWhole = !stepped;
-    voice->playbackRate = te_compute_playback_rate(e, voice,
-        dclamp(voice->noteVal + mods + voice->fineSlideLag, 0x20, 0xffff), e->tuningRatio);
+    default: break;
+    }
 }
 
 void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int rawArg, int ext, bool hasExt)
@@ -61,6 +93,15 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
     switch (op) {
     case OP_NONE: break;
     case OP_COLON: break;
+    case OP_SLASH: {
+        /* A pattern delay's repetition leaves the envelopes to run on, but where
+         * S $Dx strikes the note again it puts them back too (row.c begin_cell). */
+        const int node[4] = { (rawArg >> 8) & 0xff, rawArg & 0xff,
+                              hasExt ? (ext >> 8) & 0xff : ENV_LEAVE, hasExt ? ext & 0xff : ENV_LEAVE };
+        if (e->patternDelayActive && voice->cellTick == 0) break;
+        FOR_EACH_LAYER_TARGET(e, voice, vi, v, { te_env_place(e, v, node); });
+        break;
+    }
     case OP_7: break;
     case OP_1:
         te_update_global_behaviour(e, rawArg >> 8);
@@ -119,17 +160,18 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
         hi = (arg >> 8) & 0xff;
         lo = hi & 0x0f;
         hin = (hi >> 4) & 0x0f;
-        if (hi == 0xff || hi == 0xf0) {
+        if (hi == 0xff) {
             voice->noteVolume = imin(voice->noteVolume + 0xf * e->volStep, e->volMax); voice->rowVolume = voice->noteVolume;
         } else if (hin == 0xf && lo != 0) {
             voice->noteVolume = imax(voice->noteVolume - lo * e->volStep, 0); voice->rowVolume = voice->noteVolume;
         } else if (lo == 0xf && hin != 0) {
             voice->noteVolume = imin(voice->noteVolume + hin * e->volStep, e->volMax); voice->rowVolume = voice->noteVolume;
         } else if (hin == 0 && lo != 0) {
-            voice->slideMode = 5; voice->slideArg = -lo;
+            voice->volSlide = -lo;
         } else if (lo == 0 && hin != 0) {
-            voice->slideMode = 5; voice->slideArg = hin;
+            voice->volSlide = hin;
         }
+        slide_by_15(e, voice, hi);
         break;
     }
     case OP_E:
@@ -149,7 +191,7 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
             voice->basePitch = voice->noteVal;
             voice->amigaPeriod = -1.0;
             voice->linearFreq = -1.0;
-            fine_slide_retarget(e, voice, was);
+            fine_slide_lag(voice, was);
         } else {
             voice->slideMode = up ? 2 : 1;
             voice->slideArg = up ? arg : -arg;
@@ -189,8 +231,9 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
             int off2 = resolve_arg(ext, voice->mem.jExt2);
             if (rawArg != 0) voice->mem.jExt1 = off1;
             if (ext != 0) voice->mem.jExt2 = off2;
-            voice->arpOff1 = off1;
-            voice->arpOff2 = off2;
+            /* Signed: from $8000 on they go down. (The bytes below do not.) */
+            voice->arpOff1 = off1 - ((off1 & 0x8000) << 1);
+            voice->arpOff2 = off2 - ((off2 & 0x8000) << 1);
         } else {
             int arg = resolve_arg(rawArg, voice->mem.j);
             if (rawArg != 0) voice->mem.j = arg;
@@ -209,6 +252,7 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
          * (effects §3) — the volume column's slides are whole units already. */
         if (lo != 0) voice->volColSlideDown = lo * e->volStep;
         else if (hi != 0) voice->volColSlideUp = hi * e->volStep;
+        slide_by_15(e, voice, arg);
         break;
     }
     case OP_L: {
@@ -218,6 +262,7 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
         voice->tonePortaSpeed = voice->mem.g;
         if (lo != 0) voice->volColSlideDown = lo * e->volStep;
         else if (hi != 0) voice->volColSlideUp = hi * e->volStep;
+        slide_by_15(e, voice, arg);
         break;
     }
     case OP_M:
@@ -232,7 +277,7 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
         hi = (arg >> 8) & 0xff;
         lo = hi & 0x0f;
         hin = (hi >> 4) & 0x0f;
-        if (hi == 0xff || hi == 0xf0) voice->channelVolume = imin(voice->channelVolume + 0xf * e->volStep, e->volMax);
+        if (hi == 0xff) voice->channelVolume = imin(voice->channelVolume + 0xf * e->volStep, e->volMax);
         else if (hin == 0xf && lo != 0) voice->channelVolume = imax(voice->channelVolume - lo * e->volStep, 0);
         else if (lo == 0xf && hin != 0) voice->channelVolume = imin(voice->channelVolume + hin * e->volStep, e->volMax);
         else if (hin == 0 && lo != 0) voice->nSlideDir = -lo;
@@ -247,7 +292,7 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
         hi = (arg >> 8) & 0xff;
         lo = hi & 0x0f;
         hin = (hi >> 4) & 0x0f;
-        if (hi == 0xff || hi == 0xf0) te_apply_pan_slide(e, voice, -0xf);
+        if (hi == 0xff) te_apply_pan_slide(e, voice, -0xf);
         else if (hin == 0xf && lo != 0) te_apply_pan_slide(e, voice, lo);
         else if (lo == 0xf && hin != 0) te_apply_pan_slide(e, voice, -hin);
         else if (hin == 0 && lo != 0) voice->chanPanSlideRight = lo;
@@ -360,6 +405,7 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
         if ((rawArg & 0xf000) == 0xf000) {
             voice->funkMode = (rawArg >> 8) & 0xf;
             voice->funkSpeed = rawArg & 0xff;
+            voice->funkOnRow = true;
             break;
         }
         if ((rawArg & 0xf000) == 0xe000) {
@@ -369,6 +415,10 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
              * takes it along (trigger.c ghost_voice copies it). */
             int step = rawArg & 0xfff;
             FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->activeFadeoutStep = step; v->fadeoutOwn = true; });
+            break;
+        }
+        if ((rawArg & 0xf000) == 0xd000) {
+            plumbing(e, voice, vi, (rawArg >> 8) & 0xf, rawArg & 0xff);
             break;
         }
         if (e->ts_surroundModel == SURROUND_STEREO) break;
@@ -386,12 +436,25 @@ void te_apply_effect_row(TaudEngine *e, TaudVoice *voice, int vi, int op, int ra
 /* S $3x/$4x/$5x's nibble and low byte → LFO_WAVE_*: x bits 0…1 the shape,
  * bit 3 the second set (ramp up, square up only, square down only, smooth
  * random), bit 2 the phase (not here); the low byte's bit 7 starts the shape
- * half a cycle on. */
+ * half a cycle on. Bit 6 is S $3x's own (vibratoWide). */
 static int lfo_wave_of(int x, int lo)
 {
     static const int SECOND[4] = { LFO_WAVE_RAMP_UP, LFO_WAVE_SQUARE_UP, LFO_WAVE_SQUARE_DOWN, LFO_WAVE_SMOOTH_RANDOM };
     int w = (x & 8) ? SECOND[x & 3] : x & 3;
     return w | ((lo & 0x80) ? LFO_WAVE_HALF : 0);
+}
+
+/* S $77…$7E stop an envelope, or let it go on. The flag is on its MOTION: the
+ * value it had stays in force (IT_MUSIC.ASM UpdateInstruments), and it goes on
+ * from where it stopped. Returns whether that changed anything. */
+static bool env_run(bool *on, bool run, double *now, double *was)
+{
+    double other = *was;
+    if (*on == run) return false;
+    *on = run;
+    *was = *now;
+    *now = other;
+    return true;
 }
 
 static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
@@ -404,17 +467,31 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
         break;
     case 0x1: voice->glissandoOn = x != 0; break;
     case 0x2: {
-        double was = voice->noteVal;
         voice->noteVal = dclamp(voice->noteVal + FINETUNE_OFFSET[x], 0x20, 0xffff);
         voice->basePitch = voice->noteVal;
         voice->amigaPeriod = -1.0;
         voice->linearFreq = -1.0;
-        voice->playbackRate = te_compute_playback_rate(e, voice, voice->noteVal + held_pitch_mods(voice, was), e->tuningRatio);
         break;
     }
-    case 0x3: voice->vibratoWave = lfo_wave_of(x, arg); voice->vibratoRetrig = (x & 4) == 0; break;
+    case 0x3:
+        voice->vibratoWave = lfo_wave_of(x, arg);
+        voice->vibratoRetrig = (x & 4) == 0;
+        voice->vibratoWide = (arg & 0x40) != 0;
+        break;
     case 0x4: voice->tremoloWave = lfo_wave_of(x, arg); voice->tremoloRetrig = (x & 4) == 0; break;
-    case 0x5: voice->panbrelloWave = lfo_wave_of(x, arg); voice->panbrelloRetrig = (x & 4) == 0; break;
+    case 0x5: {
+        /* Alone of the three it starts its oscillator over where it stands, unless
+         * told to keep the phase: Impulse Tracker's S5x (IT_M_EFF.INC InitCommandS5x).
+         * To random and from it there is no phase to keep: that counts ticks (tick.c). */
+        bool counted = (voice->panbrelloWave & 7) == LFO_WAVE_RANDOM;
+        voice->panbrelloWave = lfo_wave_of(x, arg);
+        voice->panbrelloRetrig = (x & 4) == 0;
+        if (voice->panbrelloRetrig || counted != ((voice->panbrelloWave & 7) == LFO_WAVE_RANDOM)) {
+            voice->panbrelloLfoPos = 0;
+            memset(&voice->panbrelloSmooth, 0, sizeof voice->panbrelloSmooth);
+        }
+        break;
+    }
     case 0x6: e->finePatternDelayExtra += x; break;
     case 0x7: {
         bool isMeta = voice->metaForeground;
@@ -426,18 +503,22 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
         case 0x4: voice->nnaOverride = 2; break;
         case 0x5: voice->nnaOverride = 0; break;
         case 0x6: voice->nnaOverride = 3; break;
-        case 0x7: FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->volEnvOn = false; }); break;
-        case 0x8: FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->volEnvOn = true; }); break;
-        case 0x9: FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->panEnvOn = false; }); break;
-        case 0xa: FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->panEnvOn = true; }); break;
-        case 0xb: FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
-            if (v->hasPitchEnv) v->pitchEnvOn = false; else if (v->hasFilterEnv) v->filterEnvOn = false;
+        case 0x7: case 0x8: FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
+            if (env_run(&v->volEnvOn, x == 0x8, &v->envVolume, &v->envVolWas)) {
+                v->envVolMix = v->envVolume;
+                v->envVolStep = 0.0;
+            }
         }); break;
-        case 0xc: FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
-            if (v->hasPitchEnv) v->pitchEnvOn = true; else if (v->hasFilterEnv) v->filterEnvOn = true;
+        case 0x9: case 0xa: FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
+            env_run(&v->panEnvOn, x == 0xa, &v->envPan, &v->envPanWas);
         }); break;
-        case 0xd: FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->filterEnvOn = false; }); break;
-        case 0xe: FOR_EACH_LAYER_TARGET(e, voice, vi, v, { v->filterEnvOn = true; }); break;
+        case 0xb: case 0xc: FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
+            if (v->hasPitchEnv) env_run(&v->pitchEnvOn, x == 0xc, &v->envPitchValue, &v->envPitchWas);
+            else if (v->hasFilterEnv) env_run(&v->filterEnvOn, x == 0xc, &v->envFilterValue, &v->envFilterWas);
+        }); break;
+        case 0xd: case 0xe: FOR_EACH_LAYER_TARGET(e, voice, vi, v, {
+            env_run(&v->filterEnvOn, x == 0xe, &v->envFilterValue, &v->envFilterWas);
+        }); break;
         default: break;
         }
         break;
@@ -475,12 +556,16 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
         te_apply_pan_set(e, voice, arg & (e->ts_surroundModel == SURROUND_STEREO ? 0xff : 0x1ff));
         break;
     case 0xb:
+        /* A row and its pattern delay's repetitions are ONE visit: the first
+         * pass counts it and says where the song goes on, the others do
+         * neither (as FT2; PT, ST3 and IT count at every one). */
         if (x == 0) voice->loopStartRow = e->rowIndex;
+        else if (e->patternDelayActive) break;
         else if (voice->loopCount == 0) {
             voice->loopCount = x;
             e->pendingRowJump = voice->loopStartRow;
             e->pendingRowJumpLocal = true;
-        } else if (!e->patternDelayActive) {
+        } else {
             voice->loopCount--;
             if (voice->loopCount > 0) {
                 e->pendingRowJump = voice->loopStartRow;
@@ -488,7 +573,7 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
             }
         }
         break;
-    case 0xc: if (x != 0) voice->cutAtTick = x; break;
+    case 0xc: if (x != 0) voice->cutAtTick = x; break;  /* a tick of the ROW, a late cell's too */
     case 0xd: break;
     case 0xe:
         if (e->sexWinningChannel < 0) {
@@ -498,7 +583,7 @@ static void apply_s_effect(TaudEngine *e, TaudVoice *voice, int vi, int arg)
         break;
     case 0xf:
         voice->invertSpeed = arg & 0xff;
-        voice->invertAccumulator = 0;
+        voice->invertOnRow = true;      /* (the count runs on, as n_funkoffset does) */
         break;
     default:
         break;

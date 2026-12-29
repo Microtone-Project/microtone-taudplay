@@ -61,6 +61,9 @@ export function flagWithVibWave(flag, wave) {
 
 const LFO_SECOND_SET = [LFO_WAVE.RAMP_UP, LFO_WAVE.SQUARE_UP, LFO_WAVE.SQUARE_DOWN, LFO_WAVE.SMOOTH_RANDOM];
 
+/** S $3xyy's bit 6: the lane's vibrato swings four times as far. */
+export const LFO_COMMAND_WIDE = 0x40;
+
 /** The waveform an S $3x/$4x/$5x command selects, from its 16-bit argument:
  *  `{ wave, keep }`, keep = bit 2 (the phase carries over a new note). */
 export function lfoWaveOfCommand(arg) {
@@ -1186,6 +1189,8 @@ export class TaudInst {
   get duplicateCheckAction() { return ((this.dupCheckFlag >>> 2) & 0x03) | ((this.dupCheckFlag >>> 4) & 0x0c); }
   /** byte 173 bit 4: false = ImpulseTracker filter units, true = SoundFont. */
   get filterSfMode() { return ((this.fadeoutHigh >>> 4) & 1) !== 0; }
+  /** The fade-out waits for the volume envelope's end (engine spec §7.6). */
+  get fadeWaits() { return ((this.fadeoutHigh >>> 5) & 1) !== 0; }
   get isMeta() { return this.metaLayers !== null; }
   /** True for a type-4 rack: the layer table is an OPERATOR rack read by
    *  `fmProgram`, not a set of parallel layers (§7.7). */
@@ -1855,7 +1860,7 @@ export class TaudInst {
       case 20: this.pfEnvLoop = (this.pfEnvLoop & 0x00ff) | (byte << 8); break;
       case 171: this.instGlobalVolume = byte & 0xff; break;
       case 172: this.volumeFadeoutLow = byte & 0xff; break;
-      case 173: this.fadeoutHigh = byte & 0x1f; break; // bits 0-3 fadeout high, bit 4 SF filter mode
+      case 173: this.fadeoutHigh = byte & 0x3f; break; // bits 0-3 fadeout high, bit 4 SF filter mode, bit 5 the fade-out waits
       case 174: this.volumeSwing = byte & 0xff; break;
       case 175: this.vibratoSpeed = byte & 0xff; break;
       case 176: this.vibratoSweep = byte & 0xff; break;

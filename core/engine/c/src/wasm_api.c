@@ -201,7 +201,7 @@ TW_EXPORT(tw_apply_tracker_row)
 void tw_apply_tracker_row(TaudEngine *e) { te_apply_tracker_row(e); }
 
 TW_EXPORT(tw_apply_tracker_tick)
-void tw_apply_tracker_tick(TaudEngine *e) { te_apply_tracker_tick(e); }
+void tw_apply_tracker_tick(TaudEngine *e) { te_apply_tick_effects(e); te_apply_tracker_tick(e); }
 
 TW_EXPORT(tw_upload_pattern)
 void tw_upload_pattern(TaudEngine *e, int slot, const uint8_t *bytes, uint32_t len) { te_upload_pattern(e, slot, bytes, len); }
@@ -267,6 +267,20 @@ void tw_set_releases(TaudEngine *e, const uint8_t *section, uint32_t len, const 
 {
     te_set_releases(e, section, len, names != NULL ? names : (const uint8_t *)"", namesLen);
 }
+
+/** The whole `IMod` section payload (len 0 = none) and the `INam` payload its
+ *  guards are read against (§9.25): what each instrument makes of its lane's
+ *  controllers. An entry whose guard the names do not match is left out. */
+TW_EXPORT(tw_set_mods)
+void tw_set_mods(TaudEngine *e, const uint8_t *section, uint32_t len, const uint8_t *names, uint32_t namesLen)
+{
+    te_set_mods(e, section, len, names != NULL ? names : (const uint8_t *)"", namesLen);
+}
+
+/** The whole `PEfc` section payload (len 0 = none, §9.26): the project's
+ *  effectors, the commands a … z. */
+TW_EXPORT(tw_set_effectors)
+void tw_set_effectors(TaudEngine *e, const uint8_t *section, uint32_t len) { te_set_effectors(e, section, len); }
 
 /** The whole `ILyr` section payload (len 0 = no lyrics). Returns the number of
  *  entries installed, or -1 out of memory (the old set stays). */
@@ -393,6 +407,14 @@ void tw_jam_sample(TaudEngine *e, int vi, int note, const int32_t *spec)
 {
     te_jam_sample(e, vi, note, (uint32_t)spec[0], spec[1], spec[2], spec[3], spec[4], spec[5], spec[6], spec[7],
                   (uint32_t)spec[8], spec[9]);
+}
+
+/** An audition through effector `letter` (0…25), with an argument; `vol` −1 the
+ *  instrument's own. */
+TW_EXPORT(tw_jam_effector)
+void tw_jam_effector(TaudEngine *e, int vi, double note, int inst, int vol, int letter, int arg)
+{
+    te_jam_effector(e, vi, note, inst, vol, letter, arg);
 }
 
 TW_EXPORT(tw_jam_stop)
@@ -538,8 +560,8 @@ const float *tw_analysis_ring(const TaudEngine *e) { return e->analysisTap != NU
 
 /** Switch the stem-export tap on or off. While on, each rendered chunk
  *  leaves a log of every voice's pre-pan mono contribution to every frame —
- *  tw_stem_log, tw_stem_count entries of {i32 frame, lane, top, sub, patch,
- *  pad; f64 value} — in the order the mixer added them. */
+ *  tw_stem_log, tw_stem_count entries of {i32 frame, lane, top, sub, patch;
+ *  f32 pan; f64 value} — in the order the mixer added them. */
 TW_EXPORT(tw_set_stem_tap)
 void tw_set_stem_tap(TaudEngine *e, int on) { e->stemTap = on != 0; e->stemCount = 0; }
 
@@ -616,3 +638,23 @@ int tw_sounding_voices(const TaudEngine *e)
  *  unsigned 8-bit, interleaved stereo, 2 × tw_span_frames bytes into `out`. */
 TW_EXPORT(tw_pcm8)
 void tw_pcm8(TaudEngine *e, uint8_t *out) { te_pcm32f_to_pcm8(e, out); }
+
+/* ── a stereo WAV written as it is rendered ── */
+
+/** A dither at its start (free it with free()). */
+TW_EXPORT(tw_wav_dither_new)
+TeWavDither *tw_wav_dither_new(void)
+{
+    static const TeWavDither start = TE_WAV_DITHER_START;
+    TeWavDither *d = (TeWavDither *)malloc(sizeof *d);
+    if (d != NULL) *d = start;
+    return d;
+}
+
+/** The next `frames` interleaved frames as taud_encode_wav_quality would write
+ *  them: 4 bytes each into `out`, 2 when `gritty`. */
+TW_EXPORT(tw_wav_quantise)
+void tw_wav_quantise(TeWavDither *d, const float *pcm, uint32_t frames, int gritty, uint8_t *out)
+{
+    te_wav_quantise(d, pcm, frames, gritty ? TAUD_WAV_GRITTY : TAUD_WAV_CLEAN, out);
+}
