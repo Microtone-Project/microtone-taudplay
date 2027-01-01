@@ -18,6 +18,22 @@ static int s_delay_arg(const TaudEngine *e, const TaudCell *row)
     return -1;
 }
 
+/* This row's ditto (7 $xxyy) argument, the first slot's before the second's,
+ * or 0. */
+static int ditto_arg(const TaudEngine *e, const TaudCell *row)
+{
+    if (row->effect == OP_7 && row->effectArg != 0) return row->effectArg;
+    if (e->ts_wideCells && row->effect2 == OP_7) return row->effectArg2;
+    return 0;
+}
+
+/* Whether the row's note is where a glide goes: a G or L in either slot. */
+static bool row_glides(const TaudEngine *e, const TaudCell *row)
+{
+    return row->effect == OP_G || row->effect == OP_L ||
+           (e->ts_wideCells && (row->effect2 == OP_G || row->effect2 == OP_L));
+}
+
 static void schedule_dxny_action(const TaudEngine *e, TaudVoice *v, int sArg)
 {
     int y;
@@ -43,7 +59,7 @@ static const TaudPatch *rebind_patch(TaudEngine *e, const TaudVoice *v, int inst
     if (inst->patchMode != PATCH_MODE_FIRST && v->active && v->instrumentId == instId &&
             (cur = te_patch_at(inst, v->activePatchIndex)) != NULL && !cur->fallback &&
             te_pitch_in_range(v->struckNote, cur->pitchStart, cur->dLo, cur->pitchEnd, cur->dHi) &&
-            vol >= cur->volumeStart && vol <= cur->volumeEnd) {
+            te_vol_in_range(vol, cur->volumeStart, cur->vLo, cur->volumeEnd, cur->vHi)) {
         return cur;
     }
     return te_inst_resolve_patch(inst, v->struckNote, vol);
@@ -68,6 +84,7 @@ static void apply_instrument_change(TaudEngine *e, TaudVoice *v, const TaudInst 
 {
     const TaudInst *formantChip;
     const TaudFormantPatch *tract;
+    v->struckVol = te_zone_vol(e, v->noteVolume);   /* what newPatch was found by */
     te_apply_active_sample(v, newInst, newPatch);
     te_loops_start(v);
     v->invertWritePos = 0;      /* ProTracker's sample number, with a note or without (§8.4) */
@@ -217,7 +234,7 @@ bool te_take_waiting(TaudEngine *e, TaudVoice *v, double over)
 {
     const TaudInst *inst = &e->instruments[v->takeInst];
     const TaudPatch *patch = te_inst_resolve_patch(inst, v->takeNote >= 0.0 ? v->takeNote : v->struckNote,
-                                                   te_narrow_vol_axis(e, v->noteVolume));
+                                                   te_zone_vol(e, v->noteVolume));
     int wasRate = v->activeSamplingRate;
     double wasDetune = v->activeSampleDetune, shift;
     if (over >= 0.0 && !goes_round(v, inst, patch)) return false;
@@ -225,6 +242,7 @@ bool te_take_waiting(TaudEngine *e, TaudVoice *v, double over)
     v->instrumentId = v->takeInst;
     v->takeInst = 0;
     v->layerInst = 0;       /* no longer a layer's note (§12.4 Routing) */
+    v->struckVol = te_zone_vol(e, v->noteVolume);
     te_apply_active_sample(v, inst, patch);
     te_loops_start(v);
     v->funkPos = -1;
@@ -245,7 +263,7 @@ bool te_take_waiting(TaudEngine *e, TaudVoice *v, double over)
 static void wait_for_loop(TaudEngine *e, TaudVoice *v, int instId, double note)
 {
     const TaudInst *inst = &e->instruments[instId];
-    const TaudPatch *patch = te_inst_resolve_patch(inst, note >= 0.0 ? note : v->struckNote, te_narrow_vol_axis(e, v->noteVolume));
+    const TaudPatch *patch = te_inst_resolve_patch(inst, note >= 0.0 ? note : v->struckNote, te_zone_vol(e, v->noteVolume));
     v->takeInst = instId;
     v->takeNote = note;
     v->invertWritePos = 0;
@@ -272,7 +290,7 @@ static void number_beside_sentinel(TaudEngine *e, TaudVoice *v, const TaudInst *
 {
     if (inst_is_meta(inst)) return;     /* it has no one volume */
     v->noteVolume = te_row_volume_from_default(inst,
-        te_inst_resolve_patch(inst, v->struckNote, te_narrow_vol_axis(e, v->noteVolume)), e->volMax);
+        te_inst_resolve_patch(inst, v->struckNote, te_zone_vol(e, v->noteVolume)), e->volMax);
     v->rowVolume = v->noteVolume;
     if (inst->lyric != NULL) v->lyricPos = 0;   /* every number starts the lyrics over */
 }
@@ -299,21 +317,23 @@ static void begin_cell(TaudEngine *e, int vi, const TaudCell *row, bool again)
     if (e->fx != NULL) te_fx_cell(e, vi, row, again);
 
     /* ── Note ── */
-    toneG = row->effect == OP_G || row->effect == OP_L;
+    toneG = row_glides(e, row);
     note = te_cell_note(row);
     /* The number is the lane's from here on, a metainstrument's too, which
      * changes nothing of a note it does not strike. */
     if (!again && row->instrment != 0) voice->laneInst = row->instrment;
 
     /* A pattern delay's repetition re-runs the row's tick-0 events but
-     * strikes nothing (spec §2.1 step 1; Schism's start_note is the
-     * first tick of a NEW row only, FT2 reads notes only when its delay
-     * counter is 0): no note, sentinel, interrupt or instrument byte acts
+     * strikes nothing (spec §2.1 step 1; Impulse Tracker runs a repeat's
+     * effects alone, IT_MUSIC.ASM UpdateEffectData, and FT2 reads notes only
+     * when its delay counter is 0): no note, sentinel, interrupt or instrument byte acts
      * again. A row under a note delay is the exception — S $Dx plays its cell
      * on every repetition — and so is the row's S $D0ny action, a tick event. */
     if (again) {
         schedule_dxny_action(e, voice, sArg);
     } else if (note == 0x0000) {
+        /* (The first slot's alone: a compiler puts a slide beside a lone
+         * number in the second, where it bends the note and strikes nothing.) */
         bool pitchFx = row->effect == OP_E || row->effect == OP_F || row->effect == OP_G;
         if (waits) {
             wait_for_loop(e, voice, row->instrment, -1.0);
@@ -327,7 +347,7 @@ static void begin_cell(TaudEngine *e, int vi, const TaudCell *row, bool again)
             const TaudPatch *newPatch;
             int wasRate = voice->activeSamplingRate;
             double wasDetune = voice->activeSampleDetune;
-            newPatch = rebind_patch(e, voice, row->instrment, te_narrow_vol_axis(e, voice->noteVolume));
+            newPatch = rebind_patch(e, voice, row->instrment, te_zone_vol(e, voice->noteVolume));
             voice->instrumentId = row->instrment;
             voice->takeInst = 0;
             voice->layerInst = 0;   /* no longer a layer's note (§12.4 Routing) */
@@ -374,8 +394,8 @@ static void begin_cell(TaudEngine *e, int vi, const TaudCell *row, bool again)
                 int wasRate = voice->activeSamplingRate;
                 double wasDetune = voice->activeSampleDetune;
                 newInst = &e->instruments[row->instrment];
-                newPatch = take ? te_inst_resolve_patch(newInst, note, te_narrow_vol_axis(e, voice->noteVolume))
-                                : rebind_patch(e, voice, row->instrment, te_narrow_vol_axis(e, voice->noteVolume));
+                newPatch = take ? te_inst_resolve_patch(newInst, note, te_zone_vol(e, voice->noteVolume))
+                                : rebind_patch(e, voice, row->instrment, te_zone_vol(e, voice->noteVolume));
                 voice->instrumentId = row->instrment;
                 voice->takeInst = 0;
                 voice->layerInst = 0;   /* no longer a layer's note (§12.4 Routing) */
@@ -458,6 +478,61 @@ void te_begin_delayed_cell(TaudEngine *e, int vi)
     begin_cell(e, vi, &e->voices[vi].delayedCell, false);
 }
 
+/* Row `n` says `7 $xxyy` (`arg`; 0 is none): the $xx rows before it, $yy times
+ * over from here on. One with nothing to repeat leaves the last one standing. */
+static void arm_ditto(TaudVoice *voice, int arg, int n, int patLen)
+{
+    int length = (arg >> 8) & 0xff, repeats = arg & 0xff;
+    if (length == 0 || repeats == 0 || length > n) return;
+    voice->dittoSourceStart = n - length;
+    voice->dittoLength = length;
+    voice->dittoEndRow = imin(n + length * repeats - 1, patLen - 1);
+    voice->dittoActive = true;
+}
+
+/* What a row under a ditto plays: its own cell `raw`, each field it leaves empty
+ * taken from the row it repeats, `src`. The two effect slots are a field each, a
+ * `7` in either as good as none. A `:` belongs to the command beside it: the
+ * source's come as a pair, and only where the row has no effect of its own. */
+static void ditto_cell(const TaudEngine *e, TaudCell *out, const TaudCell *raw, const TaudCell *src)
+{
+    bool wide = e->ts_wideCells;
+    bool volIsSet = !(raw->volumeEff == 3 && raw->volume == 0);
+    bool panIsSet = wide ? !(raw->panEff == 3 && raw->azimuth == 0 && raw->elevation == 0)
+                         : !(raw->panEff == 3 && raw->pan == 0);
+    /* A slot is written where any of it is: `0 $xxxx` is a command that does
+     * nothing, and says so in the place of the source's. */
+    bool own1 = (raw->effect != 0 || raw->effectArg != 0) && !(raw->effect == OP_7 && raw->effectArg != 0);
+    bool own2 = wide && (raw->effect2 != 0 || raw->effectArg2 != 0) && !(raw->effect2 == OP_7 && raw->effectArg2 != 0);
+    bool paired = wide && (src->effect == OP_COLON || src->effect2 == OP_COLON);
+    bool lends = !(paired && (own1 || own2));
+    /* The note travels whole: its word and its sixteenths. */
+    const TaudCell *note = raw->note != 0 ? raw : src;
+    const TaudCell *vol = volIsSet ? raw : src, *pan = panIsSet ? raw : src;
+
+    *out = *raw;
+    out->note = note->note;
+    out->noteFine = note->noteFine;
+    out->noteFrac = note->noteFrac;
+    out->instrment = raw->instrment != 0 ? raw->instrment : src->instrment;
+    out->volume = vol->volume;
+    out->volumeEff = vol->volumeEff;
+    out->pan = pan->pan;
+    out->panEff = pan->panEff;
+    out->azimuth = pan->azimuth;
+    out->elevation = pan->elevation;
+    if (!own1) {
+        bool from = lends && src->effect != OP_7;
+        out->effect = from ? src->effect : 0;
+        out->effectArg = from ? src->effectArg : 0;
+    }
+    if (!own2) {
+        bool from = wide && lends && src->effect2 != OP_7;
+        out->effect2 = from ? src->effect2 : 0;
+        out->effectArg2 = from ? src->effectArg2 : 0;
+    }
+}
+
 void te_apply_tracker_row(TaudEngine *e)
 {
     const TaudCue *cue = te_cue_at(e, e->cuePos);
@@ -471,7 +546,6 @@ void te_apply_tracker_row(TaudEngine *e)
         const TaudCell *rows, *rawRow, *row;
         TaudCell dittoRow;
         TaudVoice *voice;
-        bool isArmer;
 
         if (patNum == PATTERN_EMPTY) continue;
         patIdx = iclamp(patNum, 0, NUM_PATTERNS - 1);
@@ -481,51 +555,12 @@ void te_apply_tracker_row(TaudEngine *e)
 
         /* ── Pattern Ditto (effect 7) row-time expansion ── */
         n = e->rowIndex;
-        isArmer = rawRow->effect == OP_7 && rawRow->effectArg != 0;
-        if (isArmer) {
-            int length = (rawRow->effectArg >> 8) & 0xff;
-            int repeats = rawRow->effectArg & 0xff;
-            if (length > 0 && repeats > 0 && length <= n) {
-                int patLen = te_cue_row_limit(cue);
-                voice->dittoSourceStart = n - length;
-                voice->dittoLength = length;
-                voice->dittoEndRow = imin(n + length * repeats - 1, patLen - 1);
-                voice->dittoActive = true;
-            }
-        }
+        arm_ditto(voice, ditto_arg(e, rawRow), n, te_cue_row_limit(cue));
 
         dittoArmRow = voice->dittoSourceStart + voice->dittoLength;
         if (voice->dittoActive && n >= dittoArmRow && n <= voice->dittoEndRow) {
             int rel = (n - voice->dittoSourceStart) % voice->dittoLength;
-            const TaudCell *src = &rows[voice->dittoSourceStart + rel];
-            bool volIsSet = !(rawRow->volumeEff == 3 && rawRow->volume == 0);
-            bool panIsSet = e->ts_wideCells
-                ? !(rawRow->panEff == 3 && rawRow->azimuth == 0 && rawRow->elevation == 0)
-                : !(rawRow->panEff == 3 && rawRow->pan == 0);
-            int destOp = isArmer ? 0 : rawRow->effect;
-            int destArg = isArmer ? 0 : rawRow->effectArg;
-            int effOp, effArg;
-            bool dittoUsedSrc;
-            if (destOp != 0) { effOp = destOp; effArg = destArg; }
-            else if (src->effect != OP_7) { effOp = src->effect; effArg = src->effectArg; }
-            else { effOp = 0; effArg = 0; }
-
-            /* The note travels whole: its word and its sixteenths. */
-            dittoRow.note = rawRow->note != 0 ? rawRow->note : src->note;
-            dittoRow.noteFine = rawRow->note != 0 ? rawRow->noteFine : src->noteFine;
-            dittoRow.noteFrac = rawRow->note != 0 ? rawRow->noteFrac : src->noteFrac;
-            dittoRow.instrment = rawRow->instrment != 0 ? rawRow->instrment : src->instrment;
-            dittoRow.volume = volIsSet ? rawRow->volume : src->volume;
-            dittoRow.volumeEff = volIsSet ? rawRow->volumeEff : src->volumeEff;
-            dittoRow.pan = panIsSet ? rawRow->pan : src->pan;
-            dittoRow.panEff = panIsSet ? rawRow->panEff : src->panEff;
-            dittoRow.azimuth = panIsSet ? rawRow->azimuth : src->azimuth;
-            dittoRow.elevation = panIsSet ? rawRow->elevation : src->elevation;
-            dittoRow.effect = effOp;
-            dittoRow.effectArg = effArg;
-            dittoUsedSrc = destOp == 0 && effOp != 0;
-            dittoRow.effect2 = dittoUsedSrc ? src->effect2 : rawRow->effect2;
-            dittoRow.effectArg2 = dittoUsedSrc ? src->effectArg2 : rawRow->effectArg2;
+            ditto_cell(e, &dittoRow, rawRow, &rows[voice->dittoSourceStart + rel]);
             row = &dittoRow;
         } else {
             row = rawRow;
@@ -626,17 +661,7 @@ void te_reconstruct_ditto_state(TaudEngine *e, int startRow)
         if (patNum == PATTERN_EMPTY) continue;
         rows = te_pattern_read(e, iclamp(patNum, 0, NUM_PATTERNS - 1));
         for (n = 0; n < limit; n++) {
-            const TaudCell *rawRow = &rows[n];
-            int length, repeats;
-            if (rawRow->effect != OP_7 || rawRow->effectArg == 0) continue;
-            length = (rawRow->effectArg >> 8) & 0xff;
-            repeats = rawRow->effectArg & 0xff;
-            if (length > 0 && repeats > 0 && length <= n) {
-                voice->dittoSourceStart = n - length;
-                voice->dittoLength = length;
-                voice->dittoEndRow = imin(n + length * repeats - 1, patLen - 1);
-                voice->dittoActive = true;
-            }
+            arm_ditto(voice, ditto_arg(e, &rows[n]), n, patLen);
         }
     }
 }
